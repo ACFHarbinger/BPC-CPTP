@@ -3,6 +3,8 @@
 #include "core/solution.h"
 #include "model/model.h"
 
+#include <algorithm>
+#include <cstddef>
 #include <memory>
 #include <nanobind/nanobind.h>
 #include <nanobind/ndarray.h>
@@ -10,6 +12,8 @@
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
+#include <stdexcept>
+#include <string_view>
 
 namespace nb = nanobind;
 using namespace nb::literals;
@@ -21,6 +25,23 @@ static nb::ndarray<nb::numpy, const T, nb::shape<-1>> vec_view_numpy(const std::
                                                                      nb::handle parent) {
     return nb::ndarray<nb::numpy, const T, nb::shape<-1>>(const_cast<T*>(v.data()), {v.size()},
                                                           parent);
+}
+
+// Helper: text that may come from a file as a str, its bytes that are not UTF-8
+// escaped as \xNN; nanobind would raise UnicodeDecodeError.
+static nb::str to_str(std::string_view text) {
+    PyObject* decoded =
+        PyUnicode_DecodeUTF8(text.data(), static_cast<Py_ssize_t>(text.size()), "backslashreplace");
+    if (decoded == nullptr) {
+        throw nb::python_error();
+    }
+    return nb::steal<nb::str>(decoded);
+}
+
+// Helper: raise RuntimeError with a message that may quote such text.
+[[noreturn]] static void raise_runtime_error(const char* what) {
+    PyErr_SetObject(PyExc_RuntimeError, to_str(what).ptr());
+    throw nb::python_error();
 }
 
 NB_MODULE(_cptp, m) {
@@ -70,12 +91,23 @@ NB_MODULE(_cptp, m) {
     // object).
     nb::class_<cptp::Problem>(m, "Problem")
         .def(nb::init<>())
-        .def_rw("name", &cptp::Problem::name)
+        .def_prop_rw(
+            "name", [](const cptp::Problem& self) { return to_str(self.name); },
+            [](cptp::Problem& self, const std::string& name) { self.name = name; })
         .def_prop_ro("num_nodes", &cptp::Problem::num_nodes)
         .def_prop_ro("num_edges", &cptp::Problem::num_edges)
         .def_prop_ro("source", &cptp::Problem::source)
         .def_prop_ro("target", &cptp::Problem::target)
-        .def_prop_ro("capacity", &cptp::Problem::capacity)
+        .def_prop_ro("capacity", nb::overload_cast<>(&cptp::Problem::capacity, nb::const_),
+                     "Capacity of row 0 (the only row when num_capacities == 1)")
+        .def_prop_ro("num_capacities", &cptp::Problem::num_capacities,
+                     "Number of capacity rows m; a solution satisfies all of them")
+        .def_prop_ro(
+            "capacities",
+            [](cptp::Problem& self) {
+                return vec_view_numpy<double>(self.capacities(), nb::find(self));
+            },
+            "(m,) capacities Q_k, a read-only view")
         .def_prop_ro("is_tour", &cptp::Problem::is_tour)
         .def_prop_ro("edge_costs",
                      [](cptp::Problem& self) {
@@ -85,15 +117,36 @@ NB_MODULE(_cptp, m) {
                      [](cptp::Problem& self) {
                          return vec_view_numpy<double>(self.profits(), nb::find(self));
                      })
-        .def_prop_ro("demands",
-                     [](cptp::Problem& self) {
-                         return vec_view_numpy<double>(self.demands(), nb::find(self));
-                     })
+        .def_prop_ro(
+            "demands",
+            [](cptp::Problem& self) {
+                return vec_view_numpy<double>(self.demands(), nb::find(self));
+            },
+            "(n,) demands of row 0, a read-only view")
+        .def_prop_ro(
+            "demand_rows",
+            [](const cptp::Problem& self) {
+                // A copy the returned array owns: the rows are separate vectors.
+                const auto rows = static_cast<size_t>(self.num_capacities());
+                const auto n = static_cast<size_t>(self.num_nodes());
+                auto data = std::make_unique<std::vector<double>>(rows * n);
+                for (size_t k = 0; k < rows; ++k) {
+                    const auto& row = self.demands(static_cast<int32_t>(k));
+                    std::ranges::copy(row, data->begin() + static_cast<std::ptrdiff_t>(k * n));
+                }
+                auto* raw = data.release();
+                nb::capsule owner(
+                    raw, [](void* p) noexcept { delete static_cast<std::vector<double>*>(p); });
+                return nb::ndarray<nb::numpy, double, nb::shape<-1, -1>>(raw->data(), {rows, n},
+                                                                         std::move(owner));
+            },
+            // The array owns its copy, so not def_prop_ro's default reference_internal.
+            nb::rv_policy::move, "(m, n) demands d^k_i of every row, a copy")
         .def(
             "graph_edges",
             [](const cptp::Problem& self) {
                 const auto& g = self.graph();
-                size_t m = static_cast<size_t>(self.num_edges());
+                auto m = static_cast<size_t>(self.num_edges());
                 auto data = std::make_unique<std::vector<int32_t>>(m * 2);
                 size_t idx = 0;
                 for (auto e : g.edges()) {
@@ -106,32 +159,76 @@ NB_MODULE(_cptp, m) {
                 return nb::ndarray<nb::numpy, int32_t, nb::shape<-1, 2>>(raw->data(), {m, 2},
                                                                          std::move(owner));
             },
-            "Return (m, 2) numpy array of (tail, head) pairs")
+            "Return a (num_edges, 2) numpy array of (tail, head) pairs")
         .def(
             "__init__",
-            [](cptp::Problem* self, int32_t num_nodes, nb::ndarray<int32_t, nb::shape<-1, 2>> edges,
-               nb::ndarray<double, nb::shape<-1>> edge_costs,
-               nb::ndarray<double, nb::shape<-1>> profits,
-               nb::ndarray<double, nb::shape<-1>> demands, double capacity, int32_t source,
-               int32_t target, const std::string& name) {
+            [](cptp::Problem* self, int32_t num_nodes,
+               const nb::ndarray<int32_t, nb::shape<-1, 2>>& edges,
+               // c_contig: the 1-D arrays are read as data()..data()+n, so a
+               // strided view (e.g. D[:, k]) is converted to a dense copy first.
+               const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& edge_costs,
+               const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& profits,
+               const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& demands, double capacity,
+               int32_t source, int32_t target, const std::string& name) {
                 new (self) cptp::Problem();
                 auto e_view = edges.view();
-                int32_t m = static_cast<int32_t>(edges.shape(0));
+                auto m = static_cast<int32_t>(edges.shape(0));
                 std::vector<cptp::Edge> edge_vec(m);
-                for (int32_t i = 0; i < m; ++i)
+                for (int32_t i = 0; i < m; ++i) {
                     edge_vec[i] = {e_view(i, 0), e_view(i, 1)};
+                }
                 auto ec_view = edge_costs.view();
                 auto p_view = profits.view();
                 auto d_view = demands.view();
-                self->build(num_nodes, edge_vec,
-                            {ec_view.data(), static_cast<size_t>(edge_costs.shape(0))},
-                            {p_view.data(), static_cast<size_t>(profits.shape(0))},
-                            {d_view.data(), static_cast<size_t>(demands.shape(0))}, capacity,
-                            source, target);
+                self->build(num_nodes, edge_vec, {ec_view.data(), edge_costs.shape(0)},
+                            {p_view.data(), profits.shape(0)}, {d_view.data(), demands.shape(0)},
+                            capacity, source, target);
                 self->name = name;
             },
             "num_nodes"_a, "edges"_a, "edge_costs"_a, "profits"_a, "demands"_a, "capacity"_a,
-            "source"_a = 0, "target"_a = 0, "name"_a = "");
+            "source"_a = 0, "target"_a = 0, "name"_a = "",
+            "Build with one capacity row: demands is (n,), capacity is a number")
+        .def(
+            "__init__",
+            [](cptp::Problem* self, int32_t num_nodes,
+               const nb::ndarray<int32_t, nb::shape<-1, 2>>& edges,
+               // c_contig: the 1-D arrays are copied as data()..data()+n, so a
+               // strided view (e.g. caps[::2]) is converted to a dense copy first.
+               const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& edge_costs,
+               const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& profits,
+               const nb::ndarray<double, nb::shape<-1, -1>>& demands,
+               const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& capacities, int32_t source,
+               int32_t target, const std::string& name) {
+                new (self) cptp::Problem();
+                auto e_view = edges.view();
+                auto m = static_cast<int32_t>(edges.shape(0));
+                std::vector<cptp::Edge> edge_vec(m);
+                for (int32_t i = 0; i < m; ++i) {
+                    edge_vec[i] = {e_view(i, 0), e_view(i, 1)};
+                }
+                auto ec_view = edge_costs.view();
+                auto p_view = profits.view();
+                auto d_view = demands.view();
+                auto c_view = capacities.view();
+                std::vector<std::vector<double>> rows(demands.shape(0));
+                for (size_t k = 0; k < rows.size(); ++k) {
+                    rows[k].resize(demands.shape(1));
+                    for (size_t i = 0; i < rows[k].size(); ++i) {
+                        rows[k][i] = d_view(k, i);
+                    }
+                }
+                self->build(
+                    num_nodes, edge_vec,
+                    std::vector<double>(ec_view.data(), ec_view.data() + edge_costs.shape(0)),
+                    std::vector<double>(p_view.data(), p_view.data() + profits.shape(0)),
+                    std::move(rows),
+                    std::vector<double>(c_view.data(), c_view.data() + capacities.shape(0)), source,
+                    target);
+                self->name = name;
+            },
+            "num_nodes"_a, "edges"_a, "edge_costs"_a, "profits"_a, "demands"_a, "capacities"_a,
+            "source"_a = 0, "target"_a = 0, "name"_a = "",
+            "Build with m capacity rows: demands is (m, n), capacities is (m,)");
 
     // --- Model ---
     // Input arrays are read directly from numpy (zero-copy read via span).
@@ -141,11 +238,11 @@ NB_MODULE(_cptp, m) {
         .def("problem", &cptp::Model::problem, nb::rv_policy::reference_internal)
         .def(
             "set_graph",
-            [](cptp::Model& self, int32_t n, nb::ndarray<int32_t, nb::shape<-1, 2>> edges,
-               nb::ndarray<double, nb::shape<-1>> costs) {
+            [](cptp::Model& self, int32_t n, const nb::ndarray<int32_t, nb::shape<-1, 2>>& edges,
+               const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& costs) {
                 auto e_view = edges.view();
                 auto c_view = costs.view();
-                int32_t num_edges = static_cast<int32_t>(edges.shape(0));
+                auto num_edges = static_cast<int32_t>(edges.shape(0));
 
                 std::vector<cptp::Edge> edge_vec(num_edges);
                 for (int32_t i = 0; i < num_edges; ++i) {
@@ -160,30 +257,42 @@ NB_MODULE(_cptp, m) {
         .def("set_depot", &cptp::Model::set_depot)
         .def(
             "set_profits",
-            [](cptp::Model& self, nb::ndarray<double, nb::shape<-1>> profits) {
+            [](cptp::Model& self, const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& profits) {
                 auto view = profits.view();
-                self.set_profits({view.data(), static_cast<size_t>(profits.shape(0))});
+                self.set_profits({view.data(), profits.shape(0)});
             },
             "profits"_a)
         .def(
             "add_capacity_resource",
-            [](cptp::Model& self, nb::ndarray<double, nb::shape<-1>> demands, double limit) {
+            [](cptp::Model& self, const nb::ndarray<double, nb::shape<-1>, nb::c_contig>& demands,
+               double limit) {
                 auto view = demands.view();
-                self.add_capacity_resource({view.data(), static_cast<size_t>(demands.shape(0))},
-                                           limit);
+                self.add_capacity_resource({view.data(), demands.shape(0)}, limit);
             },
-            "demands"_a, "limit"_a)
+            "demands"_a, "limit"_a,
+            "Add a capacity row sum_i demands[i] * y_i <= limit; every row added is enforced")
         .def(
             "solve",
             [](cptp::Model& self, const cptp::SolverOptions& options) {
                 return self.solve(options);
             },
-            "options"_a = cptp::SolverOptions{});
+            "options"_a = cptp::SolverOptions{},
+            "Solve with (key, value) options: the solver's own (cptp-solve --help lists them,\n"
+            "among them the multi-capacity capacity_cut_rows, capacity_cut_surrogate,\n"
+            "labeling_rows, labeling_join and labeling_2cycle), the rest passed to HiGHS");
 
     m.attr("has_highs") = true;
 
     // IO functions (always available)
     m.def(
-        "load", [](const std::string& path) { return cptp::io::load(path); }, "path"_a,
-        "Load an CPTP instance from file (auto-detect format)");
+        "load",
+        [](const std::string& path) {
+            try {
+                return cptp::io::load(path);
+            } catch (const std::runtime_error& e) {
+                raise_runtime_error(e.what());
+            }
+        },
+        "path"_a,
+        "Load a CPTP instance from file (auto-detect format), with all its capacity rows");
 }

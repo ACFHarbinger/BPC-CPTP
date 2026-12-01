@@ -1,449 +1,436 @@
 # Patch script for HiGHS: add HighsUserSeparator + HighsUserPropagator
-# Called by FetchContent PATCH_COMMAND
-# Idempotent: safe to run multiple times.
+# Called by FetchContent PATCH_COMMAND (cmake/FetchHiGHS.cmake) with PATCH_HASH,
+# a hash of this directory's patch files.
+# Idempotent: a tree already patched with PATCH_HASH is left alone (the patch
+# step runs on every configure); otherwise it restores the pristine HiGHS
+# checkout, patches it and records PATCH_HASH.
 
-# Detect source layout: v1.13+ uses highs/ subdirectory
-if(EXISTS "${SOURCE_DIR}/highs/mip")
-    set(MIP_DIR "${SOURCE_DIR}/highs/mip")
-    set(SRC_PREFIX "mip")
-else()
-    set(MIP_DIR "${SOURCE_DIR}/src/mip")
-    set(SRC_PREFIX "mip")
+if(NOT SOURCE_DIR OR NOT PATCH_DIR OR NOT PATCH_HASH OR NOT GIT_EXECUTABLE)
+    message(FATAL_ERROR
+      "apply_patch.cmake needs SOURCE_DIR, PATCH_DIR, PATCH_HASH and GIT_EXECUTABLE")
 endif()
 
-# Copy HighsUserSeparator.h and .cpp
-file(COPY "${PATCH_DIR}/HighsUserSeparator.h"
-     DESTINATION "${MIP_DIR}/")
-file(COPY "${PATCH_DIR}/HighsUserSeparator.cpp"
-     DESTINATION "${MIP_DIR}/")
+# Untracked, so the reset below removes it and a failed run leaves none.
+set(_stamp "${SOURCE_DIR}/.cptp_patch_hash")
+if(EXISTS "${_stamp}")
+    file(READ "${_stamp}" _stamp_hash)
+    if(_stamp_hash STREQUAL PATCH_HASH)
+        message(STATUS "HiGHS already patched with ${PATCH_HASH}, skipping")
+        return()
+    endif()
+endif()
 
-# Copy HighsUserPropagator.h and .cpp
-file(COPY "${PATCH_DIR}/HighsUserPropagator.h"
-     DESTINATION "${MIP_DIR}/")
-file(COPY "${PATCH_DIR}/HighsUserPropagator.cpp"
-     DESTINATION "${MIP_DIR}/")
+# Start from the commit FetchContent checked out: drop an earlier run's edits
+# (staged ones too) and copied sources, so every anchor below is matched
+# against pristine HiGHS.
+execute_process(COMMAND "${GIT_EXECUTABLE}" checkout HEAD -- .
+    WORKING_DIRECTORY "${SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+execute_process(COMMAND "${GIT_EXECUTABLE}" clean -fdq
+    WORKING_DIRECTORY "${SOURCE_DIR}" COMMAND_ERROR_IS_FATAL ANY)
+
+# Replace ANCHOR with REPLACEMENT in the variable VAR, which must hold exactly
+# COUNT occurrences of ANCHOR. An anchor HiGHS no longer carries (a rename or a
+# reformat after a bump) is a FATAL_ERROR here, not a silent no-op that shows
+# up later at link time, or as a feature quietly off or a wrong optimum.
+function(cptp_replace var count anchor replacement)
+    string(LENGTH "${${var}}" _len)
+    string(REPLACE "${anchor}" "" _stripped "${${var}}")
+    string(LENGTH "${_stripped}" _len_stripped)
+    string(LENGTH "${anchor}" _len_anchor)
+    math(EXPR _found "(${_len} - ${_len_stripped}) / ${_len_anchor}")
+    if(NOT _found EQUAL count)
+        message(FATAL_ERROR
+          "HiGHS patch anchor in ${var} matched ${_found} times, expected "
+          "${count}. Update the anchor in apply_patch.cmake:\n${anchor}")
+    endif()
+    string(REPLACE "${anchor}" "${replacement}" _patched "${${var}}")
+    set(${var} "${_patched}" PARENT_SCOPE)
+endfunction()
+
+# Source layout: v1.13+ keeps the sources under highs/
+set(MIP_DIR "${SOURCE_DIR}/highs/mip")
+set(SRC_PREFIX "mip")
+
+# Copy HighsUserHooks.h, HighsUserSeparator and HighsUserPropagator (.h and
+# .cpp). configure_file gives the copy a fresh mtime; file(COPY) would keep the
+# source's, and a source older than its object (cp -p, rsync -t, tar) would not
+# be rebuilt.
+foreach(_name IN ITEMS HighsUserHooks.h
+                       HighsUserSeparator.h HighsUserSeparator.cpp
+                       HighsUserPropagator.h HighsUserPropagator.cpp)
+    configure_file("${PATCH_DIR}/${_name}" "${MIP_DIR}/${_name}" COPYONLY)
+endforeach()
 
 # ── 1. Patch cmake/sources.cmake: add HighsUserSeparator to source lists ──
 file(READ "${SOURCE_DIR}/cmake/sources.cmake" SOURCES_CONTENT)
 
-string(FIND "${SOURCES_CONTENT}" "HighsUserSeparator" _src_found)
-if(_src_found EQUAL -1)
-    # Add .cpp after HighsModkSeparator.cpp
-    string(REPLACE
-      "${SRC_PREFIX}/HighsModkSeparator.cpp"
-      "${SRC_PREFIX}/HighsModkSeparator.cpp\n    ${SRC_PREFIX}/HighsUserSeparator.cpp\n    ${SRC_PREFIX}/HighsUserPropagator.cpp"
-      SOURCES_CONTENT "${SOURCES_CONTENT}")
+# Add .cpp after HighsModkSeparator.cpp
+cptp_replace(SOURCES_CONTENT 1
+  "${SRC_PREFIX}/HighsModkSeparator.cpp"
+  "${SRC_PREFIX}/HighsModkSeparator.cpp\n    ${SRC_PREFIX}/HighsUserSeparator.cpp\n    ${SRC_PREFIX}/HighsUserPropagator.cpp")
 
-    # Add .h after HighsModkSeparator.h
-    string(REPLACE
-      "${SRC_PREFIX}/HighsModkSeparator.h"
-      "${SRC_PREFIX}/HighsModkSeparator.h\n    ${SRC_PREFIX}/HighsUserSeparator.h\n    ${SRC_PREFIX}/HighsUserPropagator.h"
-      SOURCES_CONTENT "${SOURCES_CONTENT}")
+# Add .h after HighsModkSeparator.h
+cptp_replace(SOURCES_CONTENT 1
+  "${SRC_PREFIX}/HighsModkSeparator.h"
+  "${SRC_PREFIX}/HighsModkSeparator.h\n    ${SRC_PREFIX}/HighsUserHooks.h\n    ${SRC_PREFIX}/HighsUserSeparator.h\n    ${SRC_PREFIX}/HighsUserPropagator.h")
 
-    file(WRITE "${SOURCE_DIR}/cmake/sources.cmake" "${SOURCES_CONTENT}")
-    message(STATUS "Added HighsUserSeparator + HighsUserPropagator to cmake/sources.cmake")
-else()
-    # HighsUserSeparator present; check if HighsUserPropagator also present
-    string(FIND "${SOURCES_CONTENT}" "HighsUserPropagator" _prop_found)
-    if(_prop_found EQUAL -1)
-        string(REPLACE
-          "${SRC_PREFIX}/HighsUserSeparator.cpp"
-          "${SRC_PREFIX}/HighsUserSeparator.cpp\n    ${SRC_PREFIX}/HighsUserPropagator.cpp"
-          SOURCES_CONTENT "${SOURCES_CONTENT}")
-        string(REPLACE
-          "${SRC_PREFIX}/HighsUserSeparator.h"
-          "${SRC_PREFIX}/HighsUserSeparator.h\n    ${SRC_PREFIX}/HighsUserPropagator.h"
-          SOURCES_CONTENT "${SOURCES_CONTENT}")
-        file(WRITE "${SOURCE_DIR}/cmake/sources.cmake" "${SOURCES_CONTENT}")
-        message(STATUS "Added HighsUserPropagator to cmake/sources.cmake")
-    else()
-        message(STATUS "HighsUserSeparator + HighsUserPropagator already in cmake/sources.cmake, skipping")
-    endif()
-endif()
+# Keep every source this patch adds or edits out of HiGHS's unity build (on
+# only if(APPLE) in highs/CMakeLists.txt): batched with neighbouring HiGHS
+# sources, a file-scope name a hunk adds that a neighbour also has breaks only
+# the macOS build, which no Linux gate builds. HiGHS does the same for
+# io/filereaderlp/reader.cpp; sources.cmake is included from
+# highs/CMakeLists.txt, which defines the targets, so the property applies.
+# A hunk below that edits another HiGHS .cpp adds it to this list.
+set(_cptp_patched_sources
+  HighsUserSeparator.cpp HighsUserPropagator.cpp
+  HighsSeparation.cpp HighsMipSolverData.cpp HighsSearch.cpp
+  HighsMipSolver.cpp HighsMipWorker.cpp HighsPrimalHeuristics.cpp HighsCutPool.cpp)
+list(TRANSFORM _cptp_patched_sources PREPEND "${SRC_PREFIX}/")
+list(JOIN _cptp_patched_sources " " _cptp_patched_sources)
+string(APPEND SOURCES_CONTENT
+  "\n# cptp patch: keep the sources it adds or edits out of the unity build\n"
+  "set_source_files_properties(${_cptp_patched_sources} PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)\n")
+
+file(WRITE "${SOURCE_DIR}/cmake/sources.cmake" "${SOURCES_CONTENT}")
+message(STATUS "Added HighsUserSeparator + HighsUserPropagator to cmake/sources.cmake")
 
 # ── 2. Patch HighsSeparation.cpp: include + instantiate + lazy constraint at non-root ──
 file(READ "${MIP_DIR}/HighsSeparation.cpp" CONTENT)
 
-string(FIND "${CONTENT}" "HighsUserSeparator" _found)
-if(_found EQUAL -1)
-    # Add include for HighsUserSeparator.h after the last existing separator include
-    string(REPLACE
-      "#include \"mip/HighsTransformedLp.h\""
-      "#include \"mip/HighsTransformedLp.h\"\n#include \"mip/HighsUserSeparator.h\""
-      CONTENT "${CONTENT}")
+# Add include for HighsUserSeparator.h after the last existing separator include
+cptp_replace(CONTENT 1
+  "#include \"mip/HighsTransformedLp.h\""
+  "#include \"mip/HighsTransformedLp.h\"\n#include \"mip/HighsUserSeparator.h\"")
 
-    # Add HighsUserSeparator instantiation after the last separator emplace_back
-    string(REPLACE
-      "separators.emplace_back(new HighsModkSeparator(mipsolver));"
-      "separators.emplace_back(new HighsModkSeparator(mipsolver));\n  separators.emplace_back(new HighsUserSeparator(mipsolver));"
-      CONTENT "${CONTENT}")
+# Add HighsUserSeparator instantiation after the last separator emplace_back
+cptp_replace(CONTENT 1
+  "separators.emplace_back(new HighsModkSeparator(mipsolver));"
+  "separators.emplace_back(new HighsModkSeparator(mipsolver));\n  separators.emplace_back(new HighsUserSeparator(mipsolver));")
 
-    # Patch separate() entry condition: also enter separation when user callback
-    # is registered and LP is integer feasible (lazy constraint at non-root nodes).
-    # Original: if (lp->scaledOptimal(status) && !lp->getFractionalIntegers().empty())
-    # New:      if (lp->scaledOptimal(status) && (!lp->getFractionalIntegers().empty() || HighsUserSeparator::hasCallback()))
-    string(REPLACE
-      "if (lp->scaledOptimal(status) && !lp->getFractionalIntegers().empty())"
-      "if (lp->scaledOptimal(status) && (!lp->getFractionalIntegers().empty() || HighsUserSeparator::hasCallback()))"
-      CONTENT "${CONTENT}")
+# Patch separate() entry condition: also enter separation when user callback
+# is registered and LP is integer feasible (lazy constraint at non-root nodes).
+# The hooks are the MIP solve's (HighsUserHooks), so a tree worker on another
+# thread sees them too; `mipsolver` is lp->getMipSolver() here.
+# Original: if (lp->scaledOptimal(status) && !lp->getFractionalIntegers().empty())
+# New:      if (lp->scaledOptimal(status) && (!lp->getFractionalIntegers().empty() || HighsUserSeparator::hasCallback(mipsolver)))
+cptp_replace(CONTENT 1
+  "if (lp->scaledOptimal(status) && !lp->getFractionalIntegers().empty())"
+  "if (lp->scaledOptimal(status) && (!lp->getFractionalIntegers().empty() || HighsUserSeparator::hasCallback(mipsolver)))")
 
-    # Patch inner loop break: don't break on integer feasible if user callback is registered.
-    # Original: if (ncuts == 0 || !lp->scaledOptimal(status) || lp->getFractionalIntegers().empty())
-    # New:      if (ncuts == 0 || !lp->scaledOptimal(status) || (lp->getFractionalIntegers().empty() && !HighsUserSeparator::hasCallback()))
-    string(REPLACE
-      "if (ncuts == 0 || !lp->scaledOptimal(status) ||\n          lp->getFractionalIntegers().empty())"
-      "if (ncuts == 0 || !lp->scaledOptimal(status) ||\n          (lp->getFractionalIntegers().empty() && !HighsUserSeparator::hasCallback()))"
-      CONTENT "${CONTENT}")
+# Patch inner loop break: don't break on integer feasible if user callback is registered.
+# Original: if (ncuts == 0 || !lp->scaledOptimal(status) || lp->getFractionalIntegers().empty())
+# New:      if (ncuts == 0 || !lp->scaledOptimal(status) || (lp->getFractionalIntegers().empty() && !HighsUserSeparator::hasCallback(mipsolver)))
+cptp_replace(CONTENT 1
+  "if (ncuts == 0 || !lp->scaledOptimal(status) ||\n          lp->getFractionalIntegers().empty())"
+  "if (ncuts == 0 || !lp->scaledOptimal(status) ||\n          (lp->getFractionalIntegers().empty() && !HighsUserSeparator::hasCallback(mipsolver)))")
 
-    file(WRITE "${MIP_DIR}/HighsSeparation.cpp" "${CONTENT}")
-    message(STATUS "Applied HighsUserSeparator patch to HighsSeparation.cpp")
-else()
-    message(STATUS "HighsUserSeparator patch already applied, skipping")
-endif()
+file(WRITE "${MIP_DIR}/HighsSeparation.cpp" "${CONTENT}")
+message(STATUS "Applied HighsUserSeparator patch to HighsSeparation.cpp")
 
-# ── 3. Patch HighsMipSolverData.cpp: root separation + incumbent feasibility ──
+# ── 3. Patch HighsMipSolverData.cpp: root separation + incumbent feasibility + root tasks + user-solution incumbent ──
 file(READ "${MIP_DIR}/HighsMipSolverData.cpp" CONTENT2)
 
-string(FIND "${CONTENT2}" "HighsUserSeparator" _found2)
-if(_found2 EQUAL -1)
-    # Add include for HighsUserSeparator.h
-    string(REPLACE
-      "#include \"mip/HighsMipSolverData.h\""
-      "#include \"mip/HighsMipSolverData.h\"\n#include \"mip/HighsUserSeparator.h\""
-      CONTENT2 "${CONTENT2}")
+# Add include for HighsUserSeparator.h
+cptp_replace(CONTENT2 1
+  "#include \"mip/HighsMipSolverData.h\""
+  "#include \"mip/HighsMipSolverData.h\"\n#include \"mip/HighsUserSeparator.h\"")
 
-    # Modify the root separation loop condition to also run on integer solutions
-    # when user separator has a callback (lazy constraint behavior).
-    # Original: while (... && !lp.getFractionalIntegers().empty() && ...)
-    # New: while (... && (!lp.getFractionalIntegers().empty() || HighsUserSeparator::hasCallback()) && ...)
-    string(REPLACE
-      "!getLp().getFractionalIntegers().empty() && stall < 3"
-      "(!getLp().getFractionalIntegers().empty() || HighsUserSeparator::hasCallback()) && stall < 3"
-      CONTENT2 "${CONTENT2}")
+# Root cut-loop limits (#150): evaluateRootNode caps the main MIP's first root
+# pass at 2*sqrt(maxTreeSizeLog2) rounds and stops after 3 stalled rounds,
+# which can leave violated user cuts at the root. The solve's hooks may
+# replace either limit (HighsUserHooks::root_sepa_rounds, root_sepa_stall);
+# a sub-MIP, and a solve that sets neither, keeps HiGHS's. The round cap, like
+# HiGHS's, applies to the first root pass only (numRestarts == 0): the root
+# pass after a tree restart stays uncapped. The stall limit applies to every
+# root pass. A root restart (presolve on) still lowers the cap to the rounds
+# done, as in HiGHS.
+cptp_replace(CONTENT2 1
+  "    maxSepaRounds =\n        std::min(HighsInt(2 * std::sqrt(maxTreeSizeLog2)), maxSepaRounds);\n"
+  "    maxSepaRounds =\n        std::min(HighsInt(2 * std::sqrt(maxTreeSizeLog2)), maxSepaRounds);\n  // cptp patch: the solve's root cut-loop limits in place of HiGHS's\n  if (numRestarts == 0)\n    maxSepaRounds = HighsUserSeparator::rootSepaRounds(mipsolver, maxSepaRounds);\n  const HighsInt cptp_root_stall = HighsUserSeparator::rootSepaStall(mipsolver, 3);\n")
 
-    # Fail loudly if the root-separation anchor did not match: a silent no-op
-    # here drops lazy connectivity cuts at the root and yields wrong optima.
-    string(FIND "${CONTENT2}" "HighsUserSeparator::hasCallback" _rootsep_ok)
-    if(_rootsep_ok EQUAL -1)
-        message(FATAL_ERROR
-          "HighsMipSolverData.cpp: root-separation anchor did not match — "
-          "lazy constraints would be dropped at the root. Update the patch anchor.")
-    endif()
+# Modify the root separation loop condition to also run on integer solutions
+# when user separator has a callback (lazy constraint behavior), and to stop
+# at the solve's stall limit (above) in place of HiGHS's 3.
+# Original: while (... && !lp.getFractionalIntegers().empty() && stall < 3)
+# New: while (... && (!lp.getFractionalIntegers().empty() || HighsUserSeparator::hasCallback()) && stall < cptp_root_stall)
+cptp_replace(CONTENT2 1
+  "!getLp().getFractionalIntegers().empty() && stall < 3"
+  "(!getLp().getFractionalIntegers().empty() || HighsUserSeparator::hasCallback(mipsolver)) && stall < cptp_root_stall")
 
-    # Patch addIncumbent(): reject solutions that fail user feasibility check.
-    # For sub-MIPs (with presolve on), expand reduced solution to original space
-    # via postSolveStack.undoPrimal before checking feasibility.
-    # Original:  const bool execute_mip_solution_callback =
-    # New:       { bool user_feasible = true;
-    #              if (mipsolver.submip) { expand via undoPrimal, check }
-    #              else { check directly }
-    #              if (!user_feasible) return false; }
-    #            const bool execute_mip_solution_callback =
-    string(REPLACE
-      "  const bool execute_mip_solution_callback ="
-      "  // Reject solutions that violate user lazy constraints (e.g. SEC/GSEC)\n  {\n    bool user_feasible;\n    if (mipsolver.submip) {\n      // Sub-MIP: sol is in reduced (presolved) space; expand to original\n      HighsSolution temp_sol;\n      temp_sol.col_value = sol;\n      temp_sol.value_valid = true;\n      postSolveStack.undoPrimal(*mipsolver.options_mip_, temp_sol);\n      user_feasible = HighsUserSeparator::isFeasible(temp_sol.col_value);\n    } else {\n      user_feasible = HighsUserSeparator::isFeasible(sol);\n    }\n    if (!user_feasible) return false;\n  }\n  const bool execute_mip_solution_callback ="
-      CONTENT2 "${CONTENT2}")
+# Patch addIncumbent(): reject solutions that fail user feasibility check.
+# isFeasible(mipsolver, sol) expands a sub-MIP's reduced solution to the
+# top-level model's space (postSolveStack.undoPrimal at every sub-MIP level,
+# through the parent links section 5 adds) before checking. Section 6 adds
+# the same check to HighsMipWorker::addIncumbent, the path every incumbent of
+# the parallel tree search takes while the parallel lock is active.
+# Original:  const bool execute_mip_solution_callback =
+# New:       if (!isFeasible(mipsolver, sol)) { mark rejected; return false; }
+#            const bool execute_mip_solution_callback =
+cptp_replace(CONTENT2 1
+  "  const bool execute_mip_solution_callback ="
+  "  // Reject solutions that violate user lazy constraints (e.g. SEC/GSEC)\n  if (!HighsUserSeparator::isFeasible(mipsolver, sol)) {\n    HighsUserSeparator::markIncumbentRejected();\n    return false;\n  }\n  const bool execute_mip_solution_callback =")
 
-    # Patch runSetup(): also check user feasibility for MIP start solutions.
-    # HiGHS accepts warm-start solutions directly without calling addIncumbent(),
-    # bypassing our feasibility check. Add isFeasible() to the feasibility condition.
-    # Original: if (feasible && solobj < upper_bound) {
-    # New:      if (feasible && !mipsolver.submip) feasible = HighsUserSeparator::isFeasible(incumbent);
-    #           if (feasible && solobj < upper_bound) {
-    string(REPLACE
-      "    if (feasible && solobj < upper_bound) {\n      double prev_upper_bound = upper_bound;"
-      "    if (feasible && !mipsolver.submip) feasible = HighsUserSeparator::isFeasible(incumbent);\n    if (feasible && solobj < upper_bound) {\n      double prev_upper_bound = upper_bound;"
-      CONTENT2 "${CONTENT2}")
+# Patch runSetup(): also check user feasibility for MIP start solutions.
+# HiGHS accepts warm-start solutions directly without calling addIncumbent(),
+# bypassing our feasibility check. Add isFeasible() to the feasibility condition.
+# Original: if (feasible && solobj < upper_bound) {
+# New:      if (feasible && !mipsolver.submip) feasible = HighsUserSeparator::isFeasible(mipsolver, incumbent);
+#           if (feasible && solobj < upper_bound) {
+# The reassigned flag also gates the MIP-solution callback further down.
+# From v1.16 checkAddSolution() declares it const: drop that so it can be
+# reassigned.
+cptp_replace(CONTENT2 1
+  "    const bool feasible =\n        mipsolver.bound_violation_ <="
+  "    bool feasible =\n        mipsolver.bound_violation_ <=")
+cptp_replace(CONTENT2 1
+  "    if (feasible && solobj < upper_bound) {\n      double prev_upper_bound = upper_bound;"
+  "    if (feasible && !mipsolver.submip) feasible = HighsUserSeparator::isFeasible(mipsolver, incumbent);\n    if (feasible && solobj < upper_bound) {\n      double prev_upper_bound = upper_bound;")
 
-    file(WRITE "${MIP_DIR}/HighsMipSolverData.cpp" "${CONTENT2}")
-    message(STATUS "Applied lazy constraint + incumbent feasibility patch to HighsMipSolverData.cpp")
-else()
-    message(STATUS "HighsMipSolverData.cpp patch already applied, skipping")
-endif()
+# Root tasks (#163): evaluateRootNode spawns the analytic-centre IPM and
+# symmetry detection as tasks and joins them only later, so the root's
+# separation and user-solution queries run beside them. Each task is reported
+# to the solve's root task observer pending from its spawn, since a worker may
+# start it at any moment, so the callbacks leave it its thread; and running
+# while it runs on a thread other than the spawning one. Its body ends it
+# (HighsUserSeparator::RootTaskScope); a task cancelled before it started
+# never runs its body, so the joins after the two cancels and the task
+# group's destructor (through a RootTasksJoin declared before it) release
+# those. The spawning thread's id is captured by copy (HiGHS builds as C++11,
+# so no init-capture): the task outlives the start*() function that spawns it.
+cptp_replace(CONTENT2 1
+  "  taskGroup.spawn([&]() {\n    // first check if the analytic centre computation should be cancelled"
+  "  const std::thread::id cptp_owner = std::this_thread::get_id();\n  HighsUserSeparator::rootTaskSpawned(mipsolver);\n  taskGroup.spawn([&, cptp_owner]() {\n    const HighsUserSeparator::RootTaskScope cptp_root_task(mipsolver, cptp_owner);\n    // first check if the analytic centre computation should be cancelled")
+cptp_replace(CONTENT2 1
+  "    taskGroup.spawn([&]() {\n      double startTime = mipsolver.timer_.getWallTime();"
+  "    const std::thread::id cptp_owner = std::this_thread::get_id();\n    HighsUserSeparator::rootTaskSpawned(mipsolver);\n    taskGroup.spawn([&, cptp_owner]() {\n      const HighsUserSeparator::RootTaskScope cptp_root_task(mipsolver, cptp_owner);\n      double startTime = mipsolver.timer_.getWallTime();")
+cptp_replace(CONTENT2 1
+  "  highs::parallel::TaskGroup tg;\n  HighsProfiling* profiling = mipsolver.profiling_;"
+  "  const HighsUserSeparator::RootTasksJoin cptp_root_tasks_join(mipsolver);\n  highs::parallel::TaskGroup tg;\n  HighsProfiling* profiling = mipsolver.profiling_;")
+cptp_replace(CONTENT2 2
+  "tg.taskWait();"
+  "tg.taskWait();\n      HighsUserSeparator::rootTasksJoined(mipsolver);")
+
+# The incumbent for the user-solution callback (#197): HiGHS fills
+# data_out.mip_solution only for kCallbackMipSolution and
+# kCallbackMipImprovingSolution, and the improving one skips user solutions,
+# so cptp's LP-guided heuristic never saw HiGHS's incumbent. queryExternalSolution
+# passes the incumbent's objective (solution_objective_, kHighsInf without one)
+# and does not clear data_out, so the field is set, or cleared, every query.
+cptp_replace(CONTENT2 1
+  "    setCallbackDataOut(mipsolver_objective_value);\n    callback->data_out.external_solution_query_origin =\n        external_solution_query_origin;\n"
+  "    setCallbackDataOut(mipsolver_objective_value);\n    callback->data_out.external_solution_query_origin =\n        external_solution_query_origin;\n    // cptp patch: the incumbent, in the original space, as kCallbackMipSolution has it\n    if (mipsolver_objective_value < kHighsInf)\n      callback->data_out.mip_solution = mipsolver.solution_;\n    else\n      callback->data_out.mip_solution.clear();\n")
+
+file(WRITE "${MIP_DIR}/HighsMipSolverData.cpp" "${CONTENT2}")
+message(STATUS "Applied lazy constraint + incumbent feasibility patch to HighsMipSolverData.cpp")
 
 # ── 4. Patch HighsSearch.cpp: add HighsUserPropagator call after reduced-cost fixing ──
 file(READ "${MIP_DIR}/HighsSearch.cpp" CONTENT3)
 
-string(FIND "${CONTENT3}" "HighsUserPropagator" _found3)
-if(_found3 EQUAL -1)
-    # Add include for HighsUserPropagator.h
-    string(REPLACE
-      "#include \"mip/HighsSearch.h\""
-      "#include \"mip/HighsSearch.h\"\n#include \"mip/HighsUserPropagator.h\""
-      CONTENT3 "${CONTENT3}")
+# Add include for HighsUserPropagator.h
+cptp_replace(CONTENT3 1
+  "#include \"mip/HighsSearch.h\""
+  "#include \"mip/HighsSearch.h\"\n#include \"mip/HighsUserPropagator.h\"")
 
-    # Insert propagator call after HighsRedcostFixing::propagateRedCost and
-    # before localdom.propagate(). The 1.15 call is multi-line (parallel-MIP
-    # signature), so anchor on its closing arguments to stay unique.
-    string(REPLACE
-      "mipworker.getPseudocost(), getUpperLimit());\n            localdom.propagate();"
-      "mipworker.getPseudocost(), getUpperLimit());\n            HighsUserPropagator::propagate(localdom, mipsolver, *lp);\n            localdom.propagate();"
-      CONTENT3 "${CONTENT3}")
+# Insert propagator call after HighsRedcostFixing::propagateRedCost and
+# before localdom.propagate(). The call is multi-line (parallel-MIP
+# signature, since v1.15), so anchor on its closing arguments to stay unique.
+cptp_replace(CONTENT3 1
+  "mipworker.getPseudocost(), getUpperLimit());\n            localdom.propagate();"
+  "mipworker.getPseudocost(), getUpperLimit());\n            HighsUserPropagator::propagate(localdom, mipsolver, *lp);\n            localdom.propagate();")
 
-    # Fail loudly if the anchor did not match: a silent no-op here disables the
-    # propagator entirely (calls=0), which is a correctness regression.
-    string(FIND "${CONTENT3}" "HighsUserPropagator::propagate(" _call_ok)
-    if(_call_ok EQUAL -1)
-        message(FATAL_ERROR
-          "HighsSearch.cpp: propagator call anchor did not match — "
-          "the user propagator would be disabled. Update the patch anchor.")
-    endif()
+file(WRITE "${MIP_DIR}/HighsSearch.cpp" "${CONTENT3}")
+message(STATUS "Applied HighsUserPropagator patch to HighsSearch.cpp")
 
-    file(WRITE "${MIP_DIR}/HighsSearch.cpp" "${CONTENT3}")
-    message(STATUS "Applied HighsUserPropagator patch to HighsSearch.cpp")
-else()
-    message(STATUS "HighsSearch.cpp propagator patch already applied, skipping")
-endif()
+# ── 4c. Patch HighsSearch.cpp: keep integral nodes the lazy constraints reject ──
+# evaluateNode() hands an integral LP solution to addIncumbent() and then prunes
+# the node as bound exceeding. With lazy SECs the solution may contain subtours:
+# section 3 rejects it, the upper limit does not move, and the pruned node can
+# hold the optimum (M-n101-k10-97 proved -30918 instead of -32628 on v1.16).
+# A rejected node stays open: branch() then branches on an unfixed integer
+# column, and a node taken from the queue is separated (section 2).
+file(READ "${MIP_DIR}/HighsSearch.cpp" CONTENT3C)
 
-# ── 4a. Patch HighsLpRelaxation.h: add kBranching origin + methods ──
-file(READ "${MIP_DIR}/HighsLpRelaxation.h" LPRELAX_H)
+cptp_replace(CONTENT3C 1
+  "#include \"mip/HighsSearch.h\""
+  "#include \"mip/HighsSearch.h\"\n#include \"mip/HighsUserSeparator.h\"")
 
-string(FIND "${LPRELAX_H}" "kBranching" _found_lprelax_h)
-if(_found_lprelax_h EQUAL -1)
-    # Add kBranching to the Origin enum (match the full enum context to avoid
-    # accidentally replacing kCutPool in factory methods)
-    string(REPLACE
-      "      kCutPool,\n    };"
-      "      kCutPool,\n      kBranching,\n    };"
-      LPRELAX_H "${LPRELAX_H}")
+cptp_replace(CONTENT3C 1
+  "          double cutoffbnd = getCutoffBound();\n          addIncumbent(lp->getLpSolver().getSolution().col_value,\n                       lp->getObjective(),\n                       inheuristic ? kSolutionSourceHeuristic\n                                   : kSolutionSourceEvaluateNode);\n          if (getUpperLimit() < cutoffbnd)\n            lp->setObjectiveLimit(getUpperLimit());\n\n          if (lp->unscaledDualFeasible(status)) {"
+  "          double cutoffbnd = getCutoffBound();\n          HighsUserSeparator::takeIncumbentRejected();\n          addIncumbent(lp->getLpSolver().getSolution().col_value,\n                       lp->getObjective(),\n                       inheuristic ? kSolutionSourceHeuristic\n                                   : kSolutionSourceEvaluateNode);\n          const bool user_rejected =\n              HighsUserSeparator::takeIncumbentRejected();\n          if (getUpperLimit() < cutoffbnd)\n            lp->setObjectiveLimit(getUpperLimit());\n\n          if (!user_rejected && lp->unscaledDualFeasible(status)) {")
 
-    # Add static factory method branching() after model() factory
-    string(REPLACE
-      "static LpRow model(HighsInt index) { return LpRow{kModel, index, 0, -1}; }"
-      "static LpRow model(HighsInt index) { return LpRow{kModel, index, 0, -1}; }\n    static LpRow branching() { return LpRow{kBranching, -1, 0, -1}; }"
-      LPRELAX_H "${LPRELAX_H}")
+file(WRITE "${MIP_DIR}/HighsSearch.cpp" "${CONTENT3C}")
+message(STATUS "Applied lazy-rejection node patch to HighsSearch.cpp")
 
-    # Add method declarations after removeObsoleteRows (unique, appears once)
-    string(REPLACE
-      "void removeObsoleteRows(bool notifyPool = true);"
-      "void removeObsoleteRows(bool notifyPool = true);\n\n  HighsInt addBranchingRow(HighsInt nnz, const HighsInt* inds,\n                            const double* vals, double lo, double hi);\n\n  void removeLastBranchingRow();"
-      LPRELAX_H "${LPRELAX_H}")
+# ── 5. Hooks per MIP solve, so the parallel tree search's workers see them ──
+# The setters fill a thread_local pending set on the Highs::run() caller.
+# Tree workers run on HiGHS's executor threads (parallel/HighsTaskExecutor.h),
+# so the callbacks live on the HighsMipSolver instead: a top-level run()
+# captures the pending set before any task is spawned, and a sub-MIP (RINS,
+# RENS), which may be started on any worker thread, copies its parent's.
+file(READ "${MIP_DIR}/HighsMipSolver.h" CONTENT5H)
+cptp_replace(CONTENT5H 1
+  "struct HighsMipSolverData;"
+  "#include <atomic>\n\nstruct HighsMipSolverData;\nstruct HighsUserHooks;")
+cptp_replace(CONTENT5H 1
+  "  void setParallelLock(bool lock) const;"
+  "  void setParallelLock(bool lock) const;\n\n  // cptp patch: the user callbacks this solve runs (mip/HighsUserHooks.h)\n  std::shared_ptr<const HighsUserHooks> user_hooks_;\n  // cptp patch: the solve that started this sub-MIP, null at the top level\n  const HighsMipSolver* parent_mip_ = nullptr;\n  // cptp patch: this solve's root tasks reported pending and not yet\n  // released (HighsUserSeparator::rootTaskSpawned, #163)\n  mutable std::atomic<int> root_tasks_pending_{0};")
+file(WRITE "${MIP_DIR}/HighsMipSolver.h" "${CONTENT5H}")
 
-    file(WRITE "${MIP_DIR}/HighsLpRelaxation.h" "${LPRELAX_H}")
-    message(STATUS "Applied kBranching patch to HighsLpRelaxation.h")
-else()
-    message(STATUS "HighsLpRelaxation.h kBranching patch already applied, skipping")
-endif()
+file(READ "${MIP_DIR}/HighsMipSolver.cpp" CONTENT5)
+cptp_replace(CONTENT5 1
+  "#include \"mip/HighsMipSolver.h\""
+  "#include \"mip/HighsMipSolver.h\"\n#include \"mip/HighsUserHooks.h\"")
+# run(), not runMipPresolve(), which also creates a HighsMipSolverData.
+cptp_replace(CONTENT5 1
+  "fopen(options_mip_->mip_improving_solution_file.c_str(), \"w\");\n\n  mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));"
+  "fopen(options_mip_->mip_improving_solution_file.c_str(), \"w\");\n\n  if (!submip) user_hooks_ = HighsUserHooks::capture();\n  mipdata_ = decltype(mipdata_)(new HighsMipSolverData(*this));")
+file(WRITE "${MIP_DIR}/HighsMipSolver.cpp" "${CONTENT5}")
 
-# ── 4b. Patch HighsLpRelaxation.cpp: implement addBranchingRow/removeLastBranchingRow ──
-file(READ "${MIP_DIR}/HighsLpRelaxation.cpp" LPRELAX_CPP)
+file(READ "${MIP_DIR}/HighsPrimalHeuristics.cpp" CONTENT5P)
+cptp_replace(CONTENT5P 1
+  "  submipsolver.initialiseTerminator(mipsolver);"
+  "  submipsolver.initialiseTerminator(mipsolver);\n  submipsolver.user_hooks_ = mipsolver.user_hooks_;\n  submipsolver.parent_mip_ = &mipsolver;")
+file(WRITE "${MIP_DIR}/HighsPrimalHeuristics.cpp" "${CONTENT5P}")
+message(STATUS "Applied per-solve user hooks patch to HighsMipSolver and HighsPrimalHeuristics")
 
-string(FIND "${LPRELAX_CPP}" "addBranchingRow" _found_lprelax_cpp)
-if(_found_lprelax_cpp EQUAL -1)
-    # Handle kBranching in get(): return len=0 (branching rows have no cut/model data)
-    string(REPLACE
-      "  switch (origin) {\n    case kCutPool:\n      mipsolver.mipdata_->cutpool.getCut(index, len, inds, vals);\n      break;\n    case kModel:\n      mipsolver.mipdata_->getRow(index, len, inds, vals);\n  };"
-      "  switch (origin) {\n    case kCutPool:\n      mipsolver.mipdata_->cutpool.getCut(index, len, inds, vals);\n      break;\n    case kModel:\n      mipsolver.mipdata_->getRow(index, len, inds, vals);\n      break;\n    case kBranching:\n      len = 0; inds = nullptr; vals = nullptr;\n      break;\n  };"
-      LPRELAX_CPP "${LPRELAX_CPP}")
+# ── 6. Patch HighsMipWorker.cpp: lazy check on a tree worker's incumbent ──
+# While the parallel lock is active, HighsSearch and HighsPrimalHeuristics hand
+# incumbents to HighsMipWorker::addIncumbent, which tightens the worker's upper
+# bound and limit and buffers the solution; HighsMipSolverData::addIncumbent
+# (section 3) sees it only later, at syncSolutions. Check it here first, so a
+# solution with subtours neither tightens the worker's limits nor lets
+# evaluateNode prune its node (section 4c reads the rejection mark).
+file(READ "${MIP_DIR}/HighsMipWorker.cpp" CONTENT6)
+cptp_replace(CONTENT6 1
+  "#include \"mip/HighsMipWorker.h\""
+  "#include \"mip/HighsMipWorker.h\"\n#include \"mip/HighsUserSeparator.h\"")
+cptp_replace(CONTENT6 1
+  "                                  int solution_source) {\n  if (solobj < upper_bound) {"
+  "                                  int solution_source) {\n  // Reject solutions that violate user lazy constraints (e.g. SEC/GSEC)\n  if (!HighsUserSeparator::isFeasible(mipsolver_, sol)) {\n    HighsUserSeparator::markIncumbentRejected();\n    return false;\n  }\n  if (solobj < upper_bound) {")
+file(WRITE "${MIP_DIR}/HighsMipWorker.cpp" "${CONTENT6}")
+message(STATUS "Applied worker incumbent feasibility patch to HighsMipWorker.cpp")
 
-    # Handle kBranching in getRowLen(): return 0
-    string(REPLACE
-      "  switch (origin) {\n    case kCutPool:\n      return mipsolver.mipdata_->cutpool.getRowLength(index);\n    case kModel:\n      return mipsolver.mipdata_->ARstart_[index + 1] -\n             mipsolver.mipdata_->ARstart_[index];\n  };"
-      "  switch (origin) {\n    case kCutPool:\n      return mipsolver.mipdata_->cutpool.getRowLength(index);\n    case kModel:\n      return mipsolver.mipdata_->ARstart_[index + 1] -\n             mipsolver.mipdata_->ARstart_[index];\n    case kBranching:\n      return 0;\n  };"
-      LPRELAX_CPP "${LPRELAX_CPP}")
+# ── 7. Patch HighsCutPool.cpp: keep a cut's propagate flag through a sync ──
+# syncCutPool copies a worker's cuts into the global pool with addCut's default
+# propagate = true, so a cut added with propagate = false (cptp's RCI cuts)
+# would be propagated once synced. columnsLinked(i) is the cut's current flag:
+# false also for a cut addCut found too dense, or one the worker pool later
+# unlinked to stay within its propagation budget. Such a cut syncs as
+# non-propagated, which is weaker but never wrong: it stays a valid cut.
+file(READ "${MIP_DIR}/HighsCutPool.cpp" CONTENT7)
+cptp_replace(CONTENT7 1
+  "      syncpool.addCut(mipsolver, idxs.data(), vals.data(), Rlen, rhs_[i],\n                      rowintegral[i]);"
+  "      syncpool.addCut(mipsolver, idxs.data(), vals.data(), Rlen, rhs_[i],\n                      rowintegral[i], matrix_.columnsLinked(i));")
+file(WRITE "${MIP_DIR}/HighsCutPool.cpp" "${CONTENT7}")
+message(STATUS "Applied cut propagate-flag sync patch to HighsCutPool.cpp")
 
-    # Handle kBranching in isIntegral(): return false
-    string(REPLACE
-      "  switch (origin) {\n    case kCutPool:\n      return mipsolver.mipdata_->cutpool.cutIsIntegral(index);\n    case kModel:\n      return (mipsolver.mipdata_->rowintegral[index] != 0);\n  };"
-      "  switch (origin) {\n    case kCutPool:\n      return mipsolver.mipdata_->cutpool.cutIsIntegral(index);\n    case kModel:\n      return (mipsolver.mipdata_->rowintegral[index] != 0);\n    case kBranching:\n      return false;\n  };"
-      LPRELAX_CPP "${LPRELAX_CPP}")
-
-    # Handle kBranching in getMaxAbsVal(): return 0
-    string(REPLACE
-      "  switch (origin) {\n    case kCutPool:\n      return mipsolver.mipdata_->cutpool.getMaxAbsCutCoef(index);\n    case kModel:\n      return mipsolver.mipdata_->maxAbsRowCoef[index];\n  };"
-      "  switch (origin) {\n    case kCutPool:\n      return mipsolver.mipdata_->cutpool.getMaxAbsCutCoef(index);\n    case kModel:\n      return mipsolver.mipdata_->maxAbsRowCoef[index];\n    case kBranching:\n      return 0.0;\n  };"
-      LPRELAX_CPP "${LPRELAX_CPP}")
-
-    # Handle kBranching in slackLower(): return row lower bound
-    string(REPLACE
-      "  switch (lprows[row].origin) {\n    case LpRow::kCutPool:\n      return mipsolver.mipdata_->domain.getMinCutActivity(\n          mipsolver.mipdata_->cutpool, lprows[row].index);\n    case LpRow::kModel:"
-      "  switch (lprows[row].origin) {\n    case LpRow::kBranching:\n      return rowLower(row);\n    case LpRow::kCutPool:\n      return mipsolver.mipdata_->domain.getMinCutActivity(\n          mipsolver.mipdata_->cutpool, lprows[row].index);\n    case LpRow::kModel:"
-      LPRELAX_CPP "${LPRELAX_CPP}")
-
-    # Handle kBranching in slackUpper(): return rowupper
-    string(REPLACE
-      "  switch (lprows[row].origin) {\n    case LpRow::kCutPool:\n      return rowupper;\n    case LpRow::kModel:"
-      "  switch (lprows[row].origin) {\n    case LpRow::kBranching:\n      return rowupper;\n    case LpRow::kCutPool:\n      return rowupper;\n    case LpRow::kModel:"
-      LPRELAX_CPP "${LPRELAX_CPP}")
-
-    # Append addBranchingRow and removeLastBranchingRow implementations at the end
-    string(APPEND LPRELAX_CPP "
-// ── Dynamic branching rows ──
-
-HighsInt HighsLpRelaxation::addBranchingRow(
-    HighsInt nnz, const HighsInt* inds, const double* vals,
-    double lo, double hi) {
-  status = Status::kNotSet;
-  currentbasisstored = false;
-  basischeckpoint.reset();
-  HighsInt row = lprows.size();
-  lprows.push_back(LpRow::branching());
-  lpsolver.addRow(lo, hi, nnz, inds, vals);
-  return row;
-}
-
-void HighsLpRelaxation::removeLastBranchingRow() {
-  for (HighsInt i = (HighsInt)lprows.size() - 1; i >= 0; --i) {
-    if (lprows[i].origin == LpRow::Origin::kBranching) {
-      lpsolver.deleteRows(i, i);
-      lprows.erase(lprows.begin() + i);
-      status = Status::kNotSet;
-      currentbasisstored = false;
-      basischeckpoint.reset();
-      return;
+# ── 8. Patch HighsPostsolveStack.h: each original column's image (#162) ──
+# A sub-MIP's cut translation (HighsUserSeparator::columnImages) needs to know
+# how undoPrimal sets each original column from the presolved columns: as an
+# affine function of one presolved column, as a constant, or otherwise. The
+# scan replays undo's order on images instead of values. A column a reduction
+# removes keeps no image unless FixedCol removed it (a constant) or a
+# DoubletonEquation substituted it (colSubst = (rhs - coef * col) / coefSubst,
+# affine in col's image at that point of undo); a LinearTransform maps a
+# column affinely; a DuplicateColumn splits the merged column's value between
+# two columns, so neither has one. Every other known undo writes only the
+# column its reduction removed, through rows or bounds, so that column has
+# none; a reduction type the scan does not list (a HiGHS bump) leaves every
+# column without one, so translation fails closed. Two
+# columns may share an image's column (a doubleton's pair). The scan reads the
+# reductions' data at their recorded end positions, as undo pops it, and
+# moves the stack's read position, as undoPrimal does.
+set(_cptp_image_method [=[
+  // cptp patch: the image of each original column's undoPrimal value in the
+  // presolved columns: scale * x[col] + constant when col >= 0, the constant
+  // when col == kCptpImageConstant, none when col == kCptpImageNone.
+  static constexpr HighsInt kCptpImageConstant = -1;
+  static constexpr HighsInt kCptpImageNone = -2;
+  struct CptpColumnImage {
+    HighsInt col;
+    double scale;
+    double constant;
+  };
+  std::vector<CptpColumnImage> cptpColumnImages() {
+    std::vector<CptpColumnImage> image(nextColIndex,
+                                       {kCptpImageNone, 0.0, 0.0});
+    for (size_t i = 0; i < origColIndex.size(); ++i)
+      image[origColIndex[i]] = {static_cast<HighsInt>(i), 1.0, 0.0};
+    for (size_t i = reductions.size(); i > 0; --i) {
+      reductionValues.setPosition(reductions[i - 1].second);
+      switch (reductions[i - 1].first) {
+        case ReductionType::kLinearTransform: {
+          LinearTransform reduction;
+          reductionValues.pop(reduction);
+          CptpColumnImage& c = image[reduction.col];
+          if (c.col == kCptpImageNone) break;
+          c.scale *= reduction.scale;
+          c.constant = c.constant * reduction.scale + reduction.constant;
+          break;
+        }
+        case ReductionType::kFixedCol: {
+          std::vector<Nonzero> fixedColValues;
+          FixedCol reduction;
+          reductionValues.pop(fixedColValues);
+          reductionValues.pop(reduction);
+          image[reduction.col] = {kCptpImageConstant, 0.0, reduction.fixValue};
+          break;
+        }
+        case ReductionType::kDoubletonEquation: {
+          std::vector<Nonzero> substColValues;
+          DoubletonEquation reduction;
+          reductionValues.pop(substColValues);
+          reductionValues.pop(reduction);
+          const CptpColumnImage c = image[reduction.col];
+          if (c.col == kCptpImageNone) {
+            image[reduction.colSubst] = {kCptpImageNone, 0.0, 0.0};
+            break;
+          }
+          image[reduction.colSubst] = {
+              c.col, -reduction.coef * c.scale / reduction.coefSubst,
+              (reduction.rhs - reduction.coef * c.constant) /
+                  reduction.coefSubst};
+          break;
+        }
+        case ReductionType::kDuplicateColumn: {
+          DuplicateColumn reduction;
+          reductionValues.pop(reduction);
+          image[reduction.col] = {kCptpImageNone, 0.0, 0.0};
+          image[reduction.duplicateCol] = {kCptpImageNone, 0.0, 0.0};
+          break;
+        }
+        // Undo writes only the column these removed, or no primal value.
+        case ReductionType::kFreeColSubstitution:
+        case ReductionType::kEqualityRowAddition:
+        case ReductionType::kEqualityRowAdditions:
+        case ReductionType::kSingletonRow:
+        case ReductionType::kRedundantRow:
+        case ReductionType::kImpliedEquation:
+        case ReductionType::kForcingRow:
+        case ReductionType::kForcingColumn:
+        case ReductionType::kForcingColumnRemovedRow:
+        case ReductionType::kDuplicateRow:
+        case ReductionType::kZeroObjSingletonContinuousCol:
+        case ReductionType::kFourierMotzkinBlock:
+        case ReductionType::kFourierMotzkinObjCol:
+          break;
+        default:
+          // A reduction this scan does not know (a HiGHS bump): no image.
+          image.assign(image.size(), {kCptpImageNone, 0.0, 0.0});
+          i = 1;
+          break;
+      }
     }
+    reductionValues.resetPosition();
+    image.resize(origNumCol);
+    return image;
   }
-}
-")
+]=])
+file(READ "${SOURCE_DIR}/highs/presolve/HighsPostsolveStack.h" CONTENT8)
+cptp_replace(CONTENT8 1
+  "  size_t numReductions() const { return reductions.size(); }\n"
+  "  size_t numReductions() const { return reductions.size(); }\n${_cptp_image_method}")
+file(WRITE "${SOURCE_DIR}/highs/presolve/HighsPostsolveStack.h" "${CONTENT8}")
+message(STATUS "Applied column image patch to HighsPostsolveStack.h")
 
-    file(WRITE "${MIP_DIR}/HighsLpRelaxation.cpp" "${LPRELAX_CPP}")
-    message(STATUS "Applied addBranchingRow/removeLastBranchingRow patch to HighsLpRelaxation.cpp")
-else()
-    message(STATUS "HighsLpRelaxation.cpp branching row patch already applied, skipping")
-endif()
-
-# ── 5a. Patch HighsSearch.h: add hp_stack_pos and hp_data_idx to NodeData ──
-file(READ "${MIP_DIR}/HighsSearch.h" SEARCH_H)
-
-string(FIND "${SEARCH_H}" "hp_stack_pos" _found_search_h)
-if(_found_search_h EQUAL -1)
-    # Add fields to NodeData struct, after domgchgStackPos
-    string(REPLACE
-      "HighsInt domgchgStackPos;"
-      "HighsInt domgchgStackPos;\n    HighsInt hp_stack_pos = 0;\n    HighsInt hp_data_idx = -1;"
-      SEARCH_H "${SEARCH_H}")
-
-    # Add include for HighsUserSeparator
-    string(REPLACE
-      "#include \"mip/HighsSearch.h\""
-      "#include \"mip/HighsSearch.h\""
-      SEARCH_H "${SEARCH_H}")
-
-    file(WRITE "${MIP_DIR}/HighsSearch.h" "${SEARCH_H}")
-    message(STATUS "Applied hp_stack_pos/hp_data_idx patch to HighsSearch.h")
-else()
-    message(STATUS "HighsSearch.h hyperplane fields already applied, skipping")
-endif()
-
-# ── 5b. Patch HighsSearch.cpp: hyperplane branching in branch() ──
-file(READ "${MIP_DIR}/HighsSearch.cpp" SEARCH_CONTENT)
-
-string(FIND "${SEARCH_CONTENT}" "HighsUserSeparator" _found_search)
-if(_found_search EQUAL -1)
-    # Add includes
-    string(REPLACE
-      "#include \"mip/HighsSearch.h\""
-      "#include \"mip/HighsSearch.h\"\n#include \"mip/HighsUserSeparator.h\""
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # Insert hyperplane candidate evaluation + dynamic row branching
-    # before normal child creation.
-    string(REPLACE
-      "  // finally open a new node with the branching decision added\n  // and remember that we have one open subtree left\n  HighsInt domchgPos = localdom.getDomainChangeStack().size();\n\n  bool passStabilizerToChildNode =\n      orbitsValidInChildNode(currnode.branchingdecision);\n  localdom.changeBound(currnode.branchingdecision);\n  currnode.opensubtrees = 1;\n  nodestack.emplace_back(\n      std::max(childLb, currnode.lower_bound), currnode.estimate,\n      currnode.nodeBasis,\n      passStabilizerToChildNode ? currnode.stabilizerOrbits : nullptr);\n  nodestack.back().domgchgStackPos = domchgPos;\n\n  return NodeResult::kBranched;"
-      "  // Hyperplane branching: evaluate candidates vs variable branching\n  const auto& branchCb = HighsUserSeparator::getBranchingCallback();\n  if (branchCb && !mipsolver.submip) {\n    auto candidates = branchCb(mipsolver);\n    if (!candidates.empty()) {\n      // Use pseudocost estimates for var_score (comparable with HP scoring).\n      // SB-based childLb/other_child_lb are only meaningful when minreliable > 0.\n      double var_score = 0.0;\n      if (currnode.branchingdecision.column >= 0) {\n        double vd = pseudocost.getPseudocostDown(\n            currnode.branchingdecision.column, currnode.branching_point);\n        double vu = pseudocost.getPseudocostUp(\n            currnode.branchingdecision.column, currnode.branching_point);\n        var_score = std::min(vd, vu) * std::max(vd, vu);\n      }\n\n      int winner = HighsUserSeparator::evaluateCandidates(\n          candidates, var_score, mipsolver, (int)getCurrentDepth());\n      if (winner >= 0) {\n        auto& cand = candidates[winner];\n        const auto& sol = lp->getSolution().col_value;\n        double lhs = 0.0;\n        for (int j = 0; j < (int)cand.indices.size(); ++j)\n          lhs += cand.values[j] * sol[cand.indices[j]];\n\n        // Store hyperplane data for flip\n        HighsInt data_idx = HighsUserSeparator::allocHyperplaneData();\n        auto& data = HighsUserSeparator::getHyperplaneData(data_idx);\n        data.indices = cand.indices;\n        data.values = cand.values;\n        data.branch_value = lhs;\n        currnode.hp_data_idx = data_idx;\n\n        // Add branching row (down branch: lhs <= floor)\n        HighsInt hpPos = HighsUserSeparator::stackSize();\n        HighsUserSeparator::pushBranching(\n            mipsolver.mipdata_->getLp(), data,\n            -kHighsInf, std::floor(lhs));\n\n        // Push no-op domain marker so backtrack() has a kBranching sentinel\n        HighsInt domchgPos = localdom.getDomainChangeStack().size();\n        localdom.changeBound({localdom.col_lower_[currnode.branchingdecision.column],\n          currnode.branchingdecision.column, HighsBoundType::kLower});\n        currnode.opensubtrees = 1;\n        nodestack.emplace_back(\n            currnode.lower_bound, currnode.estimate,\n            currnode.nodeBasis, nullptr);\n        nodestack.back().domgchgStackPos = domchgPos;\n        nodestack.back().hp_stack_pos = hpPos;\n\n        return NodeResult::kBranched;\n      }\n    }\n  }\n\n  // finally open a new node with the branching decision added\n  // and remember that we have one open subtree left\n  HighsInt domchgPos = localdom.getDomainChangeStack().size();\n\n  bool passStabilizerToChildNode =\n      orbitsValidInChildNode(currnode.branchingdecision);\n  localdom.changeBound(currnode.branchingdecision);\n  currnode.opensubtrees = 1;\n  nodestack.emplace_back(\n      std::max(childLb, currnode.lower_bound), currnode.estimate,\n      currnode.nodeBasis,\n      passStabilizerToChildNode ? currnode.stabilizerOrbits : nullptr);\n  nodestack.back().domgchgStackPos = domchgPos;\n  nodestack.back().hp_stack_pos = HighsUserSeparator::stackSize();\n\n  return NodeResult::kBranched;"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # ── 5c. Patch backtrack pop_back + localdom.backtrack(): restore branching rows ──
-    # Pattern in HiGHS v1.13.1 has #ifndef NDEBUG around the backtrack() return value.
-    # We match the exact pattern: nodestack.pop_back() followed by #ifndef block.
-    # This pattern appears 3 times (backtrack, backtrackPlunge, backtrackUntilDepth).
-    string(REPLACE
-      "      nodestack.pop_back();\n#ifndef NDEBUG\n      HighsDomainChange branchchg =\n#endif\n          localdom.backtrack();"
-      "      HighsInt hpPos_pop = nodestack.back().hp_stack_pos;\n      nodestack.pop_back();\n#ifndef NDEBUG\n      HighsDomainChange branchchg =\n#endif\n          localdom.backtrack();\n      HighsUserSeparator::restoreBranching(mipsolver.mipdata_->getLp(), hpPos_pop);"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # backtrackUntilDepth has a slightly different pattern (4-space indent)
-    string(REPLACE
-      "    nodestack.pop_back();\n\n#ifndef NDEBUG\n    HighsDomainChange branchchg =\n#endif\n        localdom.backtrack();"
-      "    HighsInt hpPos_pop = nodestack.back().hp_stack_pos;\n    nodestack.pop_back();\n\n#ifndef NDEBUG\n    HighsDomainChange branchchg =\n#endif\n        localdom.backtrack();\n    HighsUserSeparator::restoreBranching(mipsolver.mipdata_->getLp(), hpPos_pop);"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # ── 5d. Patch flip sections in backtrack() and backtrackPlunge() ──
-    # When hp_data_idx >= 0, we skip the branchingdecision flip, push a no-op
-    # marker, and add the up-branch hyperplane row.
-    # This pattern appears twice (backtrack + backtrackPlunge) with 4-space indent.
-    string(REPLACE
-      "    size_t numChangedCols = localdom.getChangedCols().size();\n    bool passStabilizerToChildNode =\n        orbitsValidInChildNode(currnode.branchingdecision);\n    localdom.changeBound(currnode.branchingdecision);"
-      "    size_t numChangedCols = localdom.getChangedCols().size();\n    HighsInt hpPos_flip = HighsUserSeparator::stackSize();\n    if (currnode.hp_data_idx >= 0) {\n      // Hyperplane flip: push no-op marker + up-branch row\n      auto& flipData = HighsUserSeparator::getHyperplaneData(currnode.hp_data_idx);\n      localdom.changeBound({localdom.col_lower_[currnode.branchingdecision.column],\n          currnode.branchingdecision.column, HighsBoundType::kLower});\n      HighsUserSeparator::pushBranching(\n          mipsolver.mipdata_->getLp(), flipData,\n          std::ceil(flipData.branch_value), kHighsInf);\n    } else {\n      localdom.changeBound(currnode.branchingdecision);\n    }\n    bool passStabilizerToChildNode =\n        (currnode.hp_data_idx < 0) && orbitsValidInChildNode(currnode.branchingdecision);"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # backtrackPlunge has HighsInt instead of size_t for numChangedCols
-    string(REPLACE
-      "    HighsInt numChangedCols = localdom.getChangedCols().size();\n    bool passStabilizerToChildNode =\n        orbitsValidInChildNode(currnode.branchingdecision);\n    localdom.changeBound(currnode.branchingdecision);"
-      "    HighsInt numChangedCols = localdom.getChangedCols().size();\n    HighsInt hpPos_flip = HighsUserSeparator::stackSize();\n    if (currnode.hp_data_idx >= 0) {\n      auto& flipData = HighsUserSeparator::getHyperplaneData(currnode.hp_data_idx);\n      localdom.changeBound({localdom.col_lower_[currnode.branchingdecision.column],\n          currnode.branchingdecision.column, HighsBoundType::kLower});\n      HighsUserSeparator::pushBranching(\n          mipsolver.mipdata_->getLp(), flipData,\n          std::ceil(flipData.branch_value), kHighsInf);\n    } else {\n      localdom.changeBound(currnode.branchingdecision);\n    }\n    bool passStabilizerToChildNode =\n        (currnode.hp_data_idx < 0) && orbitsValidInChildNode(currnode.branchingdecision);"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # ── 5e. Patch flip in backtrackUntilDepth() ──
-    # This one has 2-space indent.
-    string(REPLACE
-      "  HighsInt domchgPos = localdom.getDomainChangeStack().size();\n  bool passStabilizerToChildNode =\n      orbitsValidInChildNode(currnode.branchingdecision);\n  localdom.changeBound(currnode.branchingdecision);\n  nodestack.emplace_back(\n      currnode.lower_bound, currnode.estimate, currnode.nodeBasis,\n      passStabilizerToChildNode ? currnode.stabilizerOrbits : nullptr);\n\n  lp->flushDomain(localdom);\n  nodestack.back().domgchgStackPos = domchgPos;"
-      "  HighsInt domchgPos = localdom.getDomainChangeStack().size();\n  HighsInt hpPos_flip = HighsUserSeparator::stackSize();\n  if (currnode.hp_data_idx >= 0) {\n    auto& flipData = HighsUserSeparator::getHyperplaneData(currnode.hp_data_idx);\n    localdom.changeBound({localdom.col_lower_[currnode.branchingdecision.column],\n          currnode.branchingdecision.column, HighsBoundType::kLower});\n    HighsUserSeparator::pushBranching(\n        mipsolver.mipdata_->getLp(), flipData,\n        std::ceil(flipData.branch_value), kHighsInf);\n  } else {\n    localdom.changeBound(currnode.branchingdecision);\n  }\n  bool passStabilizerToChildNode =\n      (currnode.hp_data_idx < 0) && orbitsValidInChildNode(currnode.branchingdecision);\n  nodestack.emplace_back(\n      currnode.lower_bound, currnode.estimate, currnode.nodeBasis,\n      passStabilizerToChildNode ? currnode.stabilizerOrbits : nullptr);\n\n  lp->flushDomain(localdom);\n  nodestack.back().domgchgStackPos = domchgPos;\n  nodestack.back().hp_stack_pos = hpPos_flip;"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # ── 5f. Set hp_stack_pos on flip child in backtrack() and backtrackPlunge() ──
-    # After the flip's emplace_back, set hp_stack_pos. The pattern ends with:
-    #   lp->flushDomain(localdom);
-    #   nodestack.back().domgchgStackPos = domchgPos;
-    #   break;
-    # This appears in both backtrack() and backtrackPlunge().
-    string(REPLACE
-      "    lp->flushDomain(localdom);\n    nodestack.back().domgchgStackPos = domchgPos;\n    break;"
-      "    lp->flushDomain(localdom);\n    nodestack.back().domgchgStackPos = domchgPos;\n    nodestack.back().hp_stack_pos = hpPos_flip;\n    break;"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # ── 5g. Restore branching rows when flip child is pruned or queued ──
-    # When the flip child is pruned (infeasible/cutoff) or sent to the node queue,
-    # localdom.backtrack() is called but branching rows must also be removed.
-    # The prune pattern is: "localdom.backtrack();\n      localdom.clearChangedCols(numChangedCols);\n      if (countTreeWeight)"
-    # This appears in backtrack() and backtrackPlunge().
-    string(REPLACE
-      "      localdom.backtrack();\n      localdom.clearChangedCols(numChangedCols);\n      if (countTreeWeight) treeweight += std::ldexp(1.0, -getCurrentDepth());\n      continue;"
-      "      HighsUserSeparator::restoreBranching(mipsolver.mipdata_->getLp(), hpPos_flip);\n      localdom.backtrack();\n      localdom.clearChangedCols(numChangedCols);\n      if (countTreeWeight) treeweight += std::ldexp(1.0, -getCurrentDepth());\n      continue;"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # ── 5h. Prevent hyperplane-branched nodes from going to the node queue ──
-    # The node queue stores only domain changes, not LP branching rows.
-    # Also add a guard AFTER the ancestor score loop since it can override nodeToQueue.
-    string(REPLACE
-      "    bool nodeToQueue = nodelb > mipsolver.mipdata_->optimality_limit;\n    // we check if switching"
-      "    bool nodeToQueue = nodelb > mipsolver.mipdata_->optimality_limit;\n    if (currnode.hp_data_idx >= 0) nodeToQueue = false;  // hyperplane nodes can't be queued\n    // we check if switching"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # Add a second guard right before the nodeToQueue block
-    string(REPLACE
-      "    if (nodeToQueue) {\n      // if (!mipsolver.submip) printf(\"node goes to queue\\n\");"
-      "    if (currnode.hp_data_idx >= 0) nodeToQueue = false;  // guard after ancestor score check\n    if (nodeToQueue) {\n      // if (!mipsolver.submip) printf(\"node goes to queue\\n\");"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # ── 5i. Suppress debug asserts for hyperplane branches ──
-    # The asserts check branchchg matches branchingdecision. For hyperplane branches
-    # the domain change is a no-op marker, not the branchingdecision.
-    # Guard with hp_data_idx check.
-
-    # Pattern in backtrack() and backtrackPlunge() (6-space indent, multi-line assert)
-    string(REPLACE
-      "      assert(\n          (branchchg.boundtype == HighsBoundType::kLower &&\n           branchchg.boundval >= nodestack.back().branchingdecision.boundval) ||\n          (branchchg.boundtype == HighsBoundType::kUpper &&\n           branchchg.boundval <= nodestack.back().branchingdecision.boundval));\n      assert(branchchg.boundtype ==\n             nodestack.back().branchingdecision.boundtype);\n      assert(branchchg.column == nodestack.back().branchingdecision.column);"
-      "      if (nodestack.back().hp_data_idx < 0) {\n      assert(\n          (branchchg.boundtype == HighsBoundType::kLower &&\n           branchchg.boundval >= nodestack.back().branchingdecision.boundval) ||\n          (branchchg.boundtype == HighsBoundType::kUpper &&\n           branchchg.boundval <= nodestack.back().branchingdecision.boundval));\n      assert(branchchg.boundtype ==\n             nodestack.back().branchingdecision.boundtype);\n      assert(branchchg.column == nodestack.back().branchingdecision.column);\n      }"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # Pattern in backtrackUntilDepth() (4-space indent, single-line asserts)
-    string(REPLACE
-      "    assert(\n        (branchchg.boundtype == HighsBoundType::kLower &&\n         branchchg.boundval >= nodestack.back().branchingdecision.boundval) ||\n        (branchchg.boundtype == HighsBoundType::kUpper &&\n         branchchg.boundval <= nodestack.back().branchingdecision.boundval));\n    assert(branchchg.boundtype == nodestack.back().branchingdecision.boundtype);\n    assert(branchchg.column == nodestack.back().branchingdecision.column);"
-      "    if (nodestack.back().hp_data_idx < 0) {\n    assert(\n        (branchchg.boundtype == HighsBoundType::kLower &&\n         branchchg.boundval >= nodestack.back().branchingdecision.boundval) ||\n        (branchchg.boundtype == HighsBoundType::kUpper &&\n         branchchg.boundval <= nodestack.back().branchingdecision.boundval));\n    assert(branchchg.boundtype == nodestack.back().branchingdecision.boundtype);\n    assert(branchchg.column == nodestack.back().branchingdecision.column);\n    }"
-      SEARCH_CONTENT "${SEARCH_CONTENT}")
-
-    # Fail loudly if the hyperplane-branching insertion did not match: 5a adds
-    # the NodeData fields, so a silent no-op of 5b still compiles but disables
-    # hyperplane branching (falls back to variable branching with no signal).
-    string(FIND "${SEARCH_CONTENT}" "HighsUserSeparator::evaluateCandidates" _hp_ok)
-    if(_hp_ok EQUAL -1)
-        message(FATAL_ERROR
-          "HighsSearch.cpp: hyperplane-branching anchor did not match — "
-          "the feature would be silently disabled. Update the patch anchor.")
-    endif()
-
-    file(WRITE "${MIP_DIR}/HighsSearch.cpp" "${SEARCH_CONTENT}")
-    message(STATUS "Applied hyperplane branching patch to HighsSearch.cpp")
-else()
-    message(STATUS "HighsSearch.cpp hyperplane patch already applied, skipping")
-endif()
+file(WRITE "${_stamp}" "${PATCH_HASH}")

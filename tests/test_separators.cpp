@@ -13,8 +13,10 @@
 #include "sep/separation_context.h"
 #include "sep/spi_separator.h"
 
+#include <algorithm>
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <cmath>
 #include <memory>
 
 using Catch::Matchers::WithinAbs;
@@ -428,8 +430,9 @@ TEST_CASE("SEC path: target_in_S=false gives rhs_coeff=2", "[sec][path]") {
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 && v == 3)
+        if (u == 0 && v == 3) {
             x_values[e] = 1.0;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -605,13 +608,15 @@ TEST_CASE("Primal heuristic: path produces valid open path", "[heuristic][path]"
     // Count active edges and visited nodes
     int active_edges = 0;
     for (int32_t e = 0; e < m; ++e) {
-        if (result.col_values[e] > 0.5)
+        if (result.col_values[e] > 0.5) {
             active_edges++;
+        }
     }
     int visited_nodes = 0;
     for (int32_t i = 0; i < prob.num_nodes(); ++i) {
-        if (result.col_values[m + i] > 0.5)
+        if (result.col_values[m + i] > 0.5) {
             visited_nodes++;
+        }
     }
     // Path: #edges = #visited_nodes - 1 (open path, no closing edge)
     REQUIRE(active_edges == visited_nodes - 1);
@@ -636,7 +641,7 @@ TEST_CASE("LP-guided heuristic: reduces graph and finds solution", "[heuristic]"
     std::vector<double> incumbent;
 
     // Strategy 0 (all), should find a feasible solution
-    auto result = cptp::heuristic::lp_guided_heuristic(prob, x_lp, y_lp, incumbent, 50.0, 0);
+    auto result = cptp::heuristic::lp_guided_heuristic(prob, x_lp, y_lp, incumbent, 0.0, 0);
 
     REQUIRE(result.objective < std::numeric_limits<double>::max());
     REQUIRE(result.col_values.size() == static_cast<size_t>(m + n));
@@ -658,10 +663,41 @@ TEST_CASE("LP-guided heuristic: RINS with incumbent", "[heuristic]") {
 
     // RINS strategy (2) with incumbent
     auto result =
-        cptp::heuristic::lp_guided_heuristic(prob, x_lp, y_lp, initial.col_values, 50.0, 2);
+        cptp::heuristic::lp_guided_heuristic(prob, x_lp, y_lp, initial.col_values, 0.0, 2);
 
     REQUIRE(result.objective < std::numeric_limits<double>::max());
     REQUIRE(result.col_values.size() == static_cast<size_t>(m + n));
+}
+
+TEST_CASE("LP-guided heuristic: budget 0 is no limit, a positive one bounds the work (#217)",
+          "[heuristic]") {
+    auto prob = make_small_problem();
+    const int32_t m = prob.num_edges();
+    const int32_t n = prob.num_nodes();
+    const std::vector<double> x_lp(m, 0.3);
+    const std::vector<double> y_lp(n, 0.6);
+    const std::vector<double> incumbent;
+    constexpr int kRestarts = 32;  // as the bridge's default
+    auto run = [&](double budget_ms) {
+        return cptp::heuristic::lp_guided_heuristic(prob, x_lp, y_lp, incumbent, budget_ms, 0,
+                                                    kRestarts, 7);
+    };
+
+    // The default, 0, runs every restart and ILS round: the same result each
+    // time, and the same as a budget too large to run out.
+    const auto unlimited = run(0.0);
+    REQUIRE_FALSE(unlimited.col_values.empty());
+    const auto again = run(0.0);
+    CHECK(again.objective == unlimited.objective);
+    CHECK(again.col_values == unlimited.col_values);
+    const auto generous = run(1e9);
+    CHECK(generous.objective == unlimited.objective);
+    CHECK(generous.col_values == unlimited.col_values);
+
+    // A budget that has run out before the first restart starts none.
+    const auto tiny = run(1e-6);
+    CHECK(tiny.col_values.empty());
+    CHECK_FALSE(std::isfinite(tiny.objective));
 }
 
 TEST_CASE("Reduce strategies produce valid subgraphs", "[heuristic]") {
@@ -713,8 +749,9 @@ TEST_CASE("Multistar separator basic test", "[multistar]") {
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if ((u == 0 && v == 1) || (u == 0 && v == 2) || (u == 1 && v == 2))
+        if ((u == 0 && v == 1) || (u == 0 && v == 2) || (u == 1 && v == 2)) {
             x_values[e] = 1.0;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -735,31 +772,145 @@ TEST_CASE("Multistar separator basic test", "[multistar]") {
     REQUIRE(true);
 }
 
-TEST_CASE("Comb separator basic test", "[comb]") {
-    auto prob = make_small_problem();
-    int32_t m = prob.num_edges();
-    int32_t n = prob.num_nodes();
+TEST_CASE("Multistar largest_side cuts on the largest tied min-cut side", "[multistar]") {
+    // Depot 0, customers 1 and 2, every x_e = 0.5 and y = 1. Both min cuts
+    // around 2 (and around 1) have value 1: {2} and {1, 2} ({1} and {1, 2}).
+    // The Gomory-Hu tree gives the smallest sides {1} and {2}, whose GLMs
+    // (Q = 10, q = 3) are 0.6 + 0.3 - 1 = -0.1, not violated; the largest
+    // side {1, 2} gives 2 * 6 / 10 - 1 = 0.2.
+    cptp::Problem prob;
+    const std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {1, 2}};
+    prob.build(3, edges, {1.0, 1.0, 1.0}, {0.0, 5.0, 5.0}, {0.0, 3.0, 3.0}, 10.0, 0, 0);
+    const int32_t m = prob.num_edges();
+    const std::vector<double> x_values(m, 0.5);
+    const std::vector<double> y_values = {1.0, 1.0, 1.0};
+    auto support = build_support(prob, x_values);
+
+    const auto largest = cptp::largest_min_cut_sink_side(support.graph, support.capacity, 0, 2);
+    REQUIRE_THAT(largest.value, WithinAbs(1.0, 1e-12));
+    REQUIRE(largest.on_sink_side == std::vector<bool>{false, true, true});
+    REQUIRE(support.tree->min_cut(2).on_source_side == std::vector<bool>{true, true, false});
+
+    cptp::sep::SeparationContext ctx{
+        .problem = prob,
+        .x_values = x_values,
+        .y_values = y_values,
+        .x_offset = 0,
+        .y_offset = m,
+        .tol = 1e-6,
+        .flow_tree = support.tree.get(),
+        .support_graph = &support.graph,
+        .support_capacity = &support.capacity,
+    };
+
+    cptp::sep::MultistarSeparator smallest_only;
+    REQUIRE(smallest_only.separate(ctx).empty());
+
+    cptp::sep::MultistarSeparator with_largest(cptp::sep::CapacityRows::kAll, true);
+    const auto cuts = with_largest.separate(ctx);
+    // Targets 1 and 2 share the largest side: one cut.
+    REQUIRE(cuts.size() == 1);
+    const auto& cut = cuts.front();
+    REQUIRE_THAT(cut.violation, WithinAbs(0.2, 1e-9));
+    REQUIRE_THAT(cut.rhs, WithinAbs(0.0, 1e-12));
+    // delta({1, 2}) = {0,1}, {0,2} at -(1 - 0) each; y_1, y_2 at 2 * 3 / 10.
+    std::vector<std::pair<int32_t, double>> terms;
+    terms.reserve(cut.indices.size());
+    for (size_t i = 0; i < cut.indices.size(); ++i) {
+        terms.emplace_back(cut.indices[i], cut.values[i]);
+    }
+    std::ranges::sort(terms);
+    REQUIRE(terms.size() == 4);
+    REQUIRE(terms[0].first == 0);
+    REQUIRE_THAT(terms[0].second, WithinAbs(-1.0, 1e-12));
+    REQUIRE(terms[1].first == 1);
+    REQUIRE_THAT(terms[1].second, WithinAbs(-1.0, 1e-12));
+    REQUIRE(terms[2].first == m + 1);
+    REQUIRE_THAT(terms[2].second, WithinAbs(0.6, 1e-12));
+    REQUIRE(terms[3].first == m + 2);
+    REQUIRE_THAT(terms[3].second, WithinAbs(0.6, 1e-12));
+
+    // Without the support graph in the context the option tries nothing more.
+    ctx.support_graph = nullptr;
+    REQUIRE(with_largest.separate(ctx).empty());
+}
+
+TEST_CASE("Multistar largest side leaves out nodes the support does not reach", "[multistar]") {
+    // As above plus customer 3, unvisited (x = 0 on its edges, y_3 = 0). The
+    // depot's residual does not reach 3 either, but 3 is not connected to the
+    // target, so the largest side stays {1, 2} and no second cut appears.
+    cptp::Problem prob;
+    const std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {1, 2}, {0, 3}, {1, 3}, {2, 3}};
+    prob.build(4, edges, {1.0, 1.0, 1.0, 1.0, 1.0, 1.0}, {0.0, 5.0, 5.0, 5.0}, {0.0, 3.0, 3.0, 3.0},
+               10.0, 0, 0);
+    const int32_t m = prob.num_edges();
+    const std::vector<double> x_values = {0.5, 0.5, 0.5, 0.0, 0.0, 0.0};
+    const std::vector<double> y_values = {1.0, 1.0, 1.0, 0.0};
+    auto support = build_support(prob, x_values);
+
+    const auto largest = cptp::largest_min_cut_sink_side(support.graph, support.capacity, 0, 2);
+    REQUIRE(largest.on_sink_side == std::vector<bool>{false, true, true, false});
+
+    const cptp::sep::SeparationContext ctx{
+        .problem = prob,
+        .x_values = x_values,
+        .y_values = y_values,
+        .x_offset = 0,
+        .y_offset = m,
+        .tol = 1e-6,
+        .flow_tree = support.tree.get(),
+        .support_graph = &support.graph,
+        .support_capacity = &support.capacity,
+    };
+    cptp::sep::MultistarSeparator with_largest(cptp::sep::CapacityRows::kAll, true);
+    REQUIRE(with_largest.separate(ctx).size() == 1);
+}
+
+TEST_CASE("Comb separator finds the violated comb of the two-triangle point", "[comb]") {
+    // Complete graph on depot 0 and customers 1..5. The classic point
+    // (#218): triangles {0,1,2} and {3,4,5} at 1/2, teeth 0-3, 1-4, 2-5 at
+    // 1, every y at 1. It satisfies the degree rows x(delta(i)) = 2 y_i and
+    // every SEC, and violates the comb with handle {0,1,2} (or {3,4,5}) and
+    // those three teeth: x(E(H)) + x(teeth) - y(H) = 3/2 + 3 - 3 > 1.
+    cptp::Problem prob;
+    std::vector<cptp::Edge> edges;
+    std::vector<double> costs;
+    for (int i = 0; i < 6; ++i) {
+        for (int j = i + 1; j < 6; ++j) {
+            edges.push_back({i, j});
+            costs.push_back(1.0);
+        }
+    }
+    std::vector<double> profits = {0, 1, 1, 1, 1, 1};
+    std::vector<double> demands = {0, 1, 1, 1, 1, 1};
+    prob.build(6, edges, costs, profits, demands, 100.0, 0, 0);
+    const int32_t m = prob.num_edges();
+    const int32_t n = prob.num_nodes();
+    const auto& graph = prob.graph();
 
     std::vector<double> x_values(m, 0.0);
-    std::vector<double> y_values(n, 0.0);
-
-    y_values[0] = 1.0;
-    y_values[1] = 0.5;
-    y_values[2] = 0.5;
-    y_values[3] = 0.5;
-
-    const auto& graph = prob.graph();
+    std::vector<double> y_values(n, 1.0);
+    std::vector<int32_t> tooth_edges;
     for (auto e : graph.edges()) {
-        int32_t u = graph.edge_source(e);
-        int32_t v = graph.edge_target(e);
-        if (u == 0 && v == 1)
+        const int32_t u = graph.edge_source(e);
+        const int32_t v = graph.edge_target(e);
+        const bool same_triangle = (u < 3) == (v < 3);
+        if (same_triangle) {
+            x_values[e] = 0.5;
+        } else if (v == u + 3) {
             x_values[e] = 1.0;
-        if (u == 2 && v == 3)
-            x_values[e] = 1.0;
+            tooth_edges.push_back(e);
+        }
+    }
+    for (int32_t i = 0; i < n; ++i) {
+        double degree = 0.0;
+        for (auto e : graph.incident_edges(i)) {
+            degree += x_values[e];
+        }
+        REQUIRE_THAT(degree, WithinAbs(2.0 * y_values[i], 1e-12));
     }
 
     auto support = build_support(prob, x_values);
-
     cptp::sep::SeparationContext ctx{
         .problem = prob,
         .x_values = x_values,
@@ -772,7 +923,37 @@ TEST_CASE("Comb separator basic test", "[comb]") {
 
     cptp::sep::CombSeparator comb;
     auto cuts = comb.separate(ctx);
-    REQUIRE(true);
+    // One comb per triangle as handle.
+    REQUIRE(cuts.size() == 2);
+    for (const auto& cut : cuts) {
+        REQUIRE_THAT(cut.violation, WithinAbs(0.5, 1e-9));
+        REQUIRE_THAT(cut.rhs, WithinAbs(1.0, 1e-12));
+        double lhs = 0.0;
+        std::vector<int32_t> handle_nodes;
+        int32_t edge_terms = 0;
+        for (size_t k = 0; k < cut.indices.size(); ++k) {
+            const int32_t idx = cut.indices[k];
+            if (idx < m) {
+                REQUIRE(cut.values[k] == 1.0);
+                lhs += x_values[idx];
+                ++edge_terms;
+            } else {
+                REQUIRE(cut.values[k] == -1.0);
+                lhs -= y_values[idx - m];
+                handle_nodes.push_back(idx - m);
+            }
+        }
+        REQUIRE_THAT(lhs - cut.rhs, WithinAbs(cut.violation, 1e-12));
+        // Three handle edges and three teeth.
+        REQUIRE(edge_terms == 6);
+        std::ranges::sort(handle_nodes);
+        const bool first = handle_nodes == std::vector<int32_t>{0, 1, 2};
+        const bool second = handle_nodes == std::vector<int32_t>{3, 4, 5};
+        REQUIRE((first || second));
+        for (int32_t e : tooth_edges) {
+            REQUIRE(std::ranges::find(cut.indices, e) != cut.indices.end());
+        }
+    }
 }
 
 TEST_CASE("RGLM separator basic test", "[rglm]") {
@@ -792,10 +973,12 @@ TEST_CASE("RGLM separator basic test", "[rglm]") {
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 && v == 1)
+        if (u == 0 && v == 1) {
             x_values[e] = 1.0;
-        if (u == 2 && v == 3)
+        }
+        if (u == 2 && v == 3) {
             x_values[e] = 1.0;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -892,8 +1075,9 @@ TEST_CASE("SEC separator path: multiple disconnected nodes", "[sec][path]") {
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 && v == 3)
+        if (u == 0 && v == 3) {
             x_values[e] = 1.0;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -973,13 +1157,15 @@ TEST_CASE("Warm-start: tour degree consistency", "[heuristic]") {
 
     // For each visited node, count the degree (number of incident active edges)
     for (int32_t v = 0; v < n; ++v) {
-        if (result.col_values[m + v] < 0.5)
+        if (result.col_values[m + v] < 0.5) {
             continue;  // not visited
+        }
 
         int degree = 0;
         for (auto e : graph.incident_edges(v)) {
-            if (result.col_values[e] > 0.5)
+            if (result.col_values[e] > 0.5) {
                 degree++;
+            }
         }
         // In a tour, every visited node has exactly degree 2
         REQUIRE(degree == 2);
@@ -995,13 +1181,15 @@ TEST_CASE("Warm-start: path degree consistency", "[heuristic][path]") {
     const auto& graph = prob.graph();
 
     for (int32_t v = 0; v < n; ++v) {
-        if (result.col_values[m + v] < 0.5)
+        if (result.col_values[m + v] < 0.5) {
             continue;
+        }
 
         int degree = 0;
         for (auto e : graph.incident_edges(v)) {
-            if (result.col_values[e] > 0.5)
+            if (result.col_values[e] > 0.5) {
                 degree++;
+            }
         }
         // Source and target have degree 1, intermediates have degree 2
         if (v == prob.source() || v == prob.target()) {
@@ -1020,8 +1208,8 @@ TEST_CASE("Edge elimination: infinite UB eliminates nothing", "[preprocess]") {
     auto prob = make_small_problem();
     auto eliminated =
         cptp::preprocess::edge_elimination(prob, std::numeric_limits<double>::infinity());
-    for (size_t e = 0; e < eliminated.size(); ++e) {
-        REQUIRE_FALSE(eliminated[e]);
+    for (auto&& e : eliminated) {
+        REQUIRE_FALSE(e);
     }
 }
 
@@ -1095,11 +1283,11 @@ namespace {
 /// Compute all-pairs shortest path bounds for a problem.
 std::vector<double> compute_all_pairs(const cptp::Problem& prob) {
     const int32_t n = prob.num_nodes();
-    constexpr double inf = std::numeric_limits<double>::infinity();
-    std::vector<double> ap(static_cast<size_t>(n) * n, inf);
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    std::vector<double> ap(static_cast<size_t>(n) * n, kInf);
     for (int32_t s = 0; s < n; ++s) {
         auto row = cptp::preprocess::forward_labeling(prob, s);
-        std::copy(row.begin(), row.end(), ap.begin() + static_cast<ptrdiff_t>(s) * n);
+        std::ranges::copy(row, ap.begin() + static_cast<ptrdiff_t>(s) * n);
     }
     return ap;
 }
@@ -1180,16 +1368,18 @@ TEST_CASE("SPI separator: finds pair cuts on tour with tight UB", "[spi]") {
     std::vector<double> x_values(m, 0.0);
     std::vector<double> y_values(n, 0.0);
     y_values[0] = 1.0;
-    for (int i = 1; i < n; ++i)
+    for (int i = 1; i < n; ++i) {
         y_values[i] = 0.6;
+    }
 
     // Set some fractional edges to make it look like an LP solution
     const auto& graph = prob.graph();
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 || v == 0)
+        if (u == 0 || v == 0) {
             x_values[e] = 0.5;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -1229,9 +1419,9 @@ TEST_CASE("SPI separator: finds pair cuts on tour with tight UB", "[spi]") {
         }
     }
 
-    // With lifting, pair cuts for {3,4} should include nodes 1,2 (symmetric
-    // expensive edges), so at least one cut should have more variables than
-    // just the pair.
+    // With lifting, the pair cut for {3,4} takes in a node that conflicts with
+    // both (1 or 2; not both, since 0-1-2-0 fits under UB), so at least one
+    // cut should have more variables than just the pair.
     bool found_lifted = false;
     for (const auto& cut : cuts) {
         if (cut.rhs < 1.0 + 1e-9 && cut.size() > 2) {
@@ -1252,15 +1442,17 @@ TEST_CASE("SPI separator: no cuts when UB is loose", "[spi]") {
     std::vector<double> x_values(m, 0.0);
     std::vector<double> y_values(n, 0.0);
     y_values[0] = 1.0;
-    for (int i = 1; i < n; ++i)
+    for (int i = 1; i < n; ++i) {
         y_values[i] = 0.6;
+    }
 
     const auto& graph = prob.graph();
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 || v == 0)
+        if (u == 0 || v == 0) {
             x_values[e] = 0.5;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -1295,8 +1487,9 @@ TEST_CASE("SPI separator: no cuts without all-pairs data", "[spi]") {
     std::vector<double> x_values(m, 0.0);
     std::vector<double> y_values(n, 0.0);
     y_values[0] = 1.0;
-    for (int i = 1; i < n; ++i)
+    for (int i = 1; i < n; ++i) {
         y_values[i] = 0.6;
+    }
 
     auto support = build_support(prob, x_values);
 
@@ -1331,15 +1524,17 @@ TEST_CASE("SPI separator: path problem pair cuts", "[spi][path]") {
     std::vector<double> y_values(n, 0.0);
     y_values[0] = 1.0;  // source
     y_values[4] = 1.0;  // target
-    for (int i = 1; i < 4; ++i)
+    for (int i = 1; i < 4; ++i) {
         y_values[i] = 0.7;
+    }
 
     const auto& graph = prob.graph();
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 || v == 4)
+        if (u == 0 || v == 4) {
             x_values[e] = 0.3;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -1409,15 +1604,17 @@ TEST_CASE("SPI separator: greedy extension finds set cuts", "[spi]") {
     std::vector<double> x_values(m, 0.0);
     std::vector<double> y_values(n, 0.0);
     y_values[0] = 1.0;
-    for (int i = 1; i < n; ++i)
+    for (int i = 1; i < n; ++i) {
         y_values[i] = 0.7;
+    }
 
     const auto& graph = prob.graph();
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 || v == 0)
+        if (u == 0 || v == 0) {
             x_values[e] = 0.4;
+        }
     }
 
     auto support = build_support(prob, x_values);
@@ -1449,8 +1646,9 @@ TEST_CASE("SPI separator: greedy extension finds set cuts", "[spi]") {
         REQUIRE(cut.violation > 1e-6);
         REQUIRE(cut.rhs >= 1.0 - 1e-9);
         REQUIRE(cut.rhs < static_cast<double>(cut.size()));
-        if (cut.size() >= 3)
+        if (cut.size() >= 3) {
             found_set_cut = true;
+        }
     }
     // With 4 expensive nodes and tight UB, we should find triplet+ cuts
     REQUIRE(found_set_cut);
@@ -1486,15 +1684,17 @@ TEST_CASE("SPI separator: shrinking produces minimal sets", "[spi]") {
     std::vector<double> x_values(m, 0.0);
     std::vector<double> y_values(n, 0.0);
     y_values[0] = 1.0;
-    for (int i = 1; i < n; ++i)
+    for (int i = 1; i < n; ++i) {
         y_values[i] = 0.8;
+    }
 
     const auto& graph = prob.graph();
     for (auto e : graph.edges()) {
         int32_t u = graph.edge_source(e);
         int32_t v = graph.edge_target(e);
-        if (u == 0 || v == 0)
+        if (u == 0 || v == 0) {
             x_values[e] = 0.5;
+        }
     }
 
     auto support = build_support(prob, x_values);

@@ -1,26 +1,22 @@
 #include "mip/HighsUserPropagator.h"
 
-// Thread-local callback storage — each thread gets its own copy,
-// enabling concurrent Highs instances on different threads.
-namespace {
-thread_local HighsUserPropagator::Callback callback_;
-}  // namespace
+#include <utility>
 
 void HighsUserPropagator::setCallback(Callback cb) {
-    callback_ = std::move(cb);
+    HighsUserHooks::pending().propagator = std::move(cb);
 }
 
 void HighsUserPropagator::clearCallback() {
-    callback_ = nullptr;
+    HighsUserHooks::pending().propagator = nullptr;
 }
 
 bool HighsUserPropagator::hasCallback() {
-    return static_cast<bool>(callback_);
+    return static_cast<bool>(HighsUserHooks::pending().propagator);
 }
 
 void HighsUserPropagator::propagate(HighsDomain& domain, const HighsMipSolver& mipsolver,
                                     const HighsLpRelaxation& lp) {
-    if (callback_) {
-        callback_(domain, mipsolver, lp);
+    if (mipsolver.user_hooks_ && mipsolver.user_hooks_->propagator) {
+        mipsolver.user_hooks_->propagator(domain, mipsolver, lp);
     }
 }

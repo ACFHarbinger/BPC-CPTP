@@ -1,4 +1,4 @@
-from cptp._cptp import (  # pyrefly: ignore[missing-import]  # native extension built by CMake
+from cptp._cptp import (
     # Solver API
     Model,
     # Core types

@@ -6,26 +6,45 @@
 # by compare_pathwyse.py.
 #
 # Usage:
-#   ./benchmarks/run_pathwyse_reference.sh [--time-limit N] [instance_or_dir]
+#   ./benchmarks/run_pathwyse_reference.sh [--time-limit N] [--algo A] [--out F]
+#                                          [instance_or_dir ...]
 #
 # Arguments:
 #   --time-limit N       Per-instance time limit in seconds (default: 3600)
-#   instance_or_dir      Single instance file or directory of instances.
-#                        Default: both benchmarks/instances/spprclib and
+#   --algo A             PWDefault (default) or PWBucket (PathWyse's suggested
+#                        settings for cyclic networks)
+#   --out F              Output CSV (default: benchmarks/pathwyse-<algo>.csv)
+#   instance_or_dir      Instance files or directories of instances, e.g.
+#                        benchmarks/instances/multicap/spprclib/m2 for the
+#                        multi-capacity sets. Default: both
+#                        benchmarks/instances/spprclib and
 #                        benchmarks/instances/roberti.
 #
 # Output:
-#   benchmarks/pathwyse.csv — committed CSV with timestamp and machine columns.
+#   The --out CSV, with algo, timestamp, machine and PathWyse commit columns.
 #   Existing rows for re-run instances are replaced; other rows are preserved.
+#   Each target's rows replace the old ones only once that target has run to
+#   the end, so a target interrupted, or failing before it writes, keeps its
+#   old rows. A target that runs to the end replaces them, whatever its runs
+#   ended in: a PathWyse run that failed becomes an ERROR row.
+#   benchmarks/pathwyse.csv holds the paper's rows (an unpinned PathWyse, see
+#   setup_pathwyse.sh) in the older column layout and is not written to.
 #
 # Prerequisites:
-#   PathWyse must be built: run ./benchmarks/setup_pathwyse.sh first.
+#   PathWyse must be built: run ./benchmarks/setup_pathwyse.sh first. Only the
+#   pinned build runs: a binary whose provenance stamp does not prove it was
+#   built at setup_pathwyse.sh's PATHWYSE_COMMIT, in the directory it was
+#   built in, is refused (PATHWYSE_BIN may point at another such build; a
+#   binary copied out of its build directory is refused, as it would still
+#   load its library from there).
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 TIME_LIMIT=3600
+ALGO=PWDefault
+OUTFILE=""
 TARGETS=()
 
 usage() {
@@ -37,6 +56,10 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         --time-limit)
             TIME_LIMIT="$2"; shift 2 ;;
+        --algo)
+            ALGO="$2"; shift 2 ;;
+        --out)
+            OUTFILE="$2"; shift 2 ;;
         --help|-h)
             usage 0 ;;
         -*)
@@ -54,61 +77,70 @@ if [[ ${#TARGETS[@]} -eq 0 ]]; then
     )
 fi
 
-OUTFILE="$SCRIPT_DIR/pathwyse.csv"
-
-# Detect machine info
-MACHINE="$(lscpu | grep 'Model name' | sed 's/.*: *//' | sed 's/  */ /g') $(nproc)T"
-
-# Collect instance stems to be (re-)run for dedup
-collect_stems() {
-    local target="$1"
-    if [[ -f "$target" ]]; then
-        basename "${target%.*}"
-    elif [[ -d "$target" ]]; then
-        find "$target" -maxdepth 1 \( -name '*.sppcc' -o -name '*.vrp' \) -exec basename {} \; | sed 's/\.[^.]*$//' | sort
-    fi
-}
-
-INSTANCE_STEMS=()
-for target in "${TARGETS[@]}"; do
-    while IFS= read -r stem; do
-        INSTANCE_STEMS+=("$stem")
-    done < <(collect_stems "$target")
-done
-
-# Remove existing rows for instances we're about to run
-if [[ -f "$OUTFILE" ]]; then
-    TMPFILE="$(mktemp)"
-    trap 'rm -f "$TMPFILE"' EXIT
-    head -1 "$OUTFILE" > "$TMPFILE"
-    tail -n +2 "$OUTFILE" | while IFS= read -r line; do
-        row_instance="${line%%,*}"
-        skip=false
-        for stem in "${INSTANCE_STEMS[@]}"; do
-            if [[ "$row_instance" == "$stem" ]]; then
-                skip=true
-                break
-            fi
-        done
-        if ! $skip; then
-            echo "$line" >> "$TMPFILE"
-        fi
-    done
-    cp "$TMPFILE" "$OUTFILE"
-    rm -f "$TMPFILE"
+if [[ -z "$OUTFILE" ]]; then
+    OUTFILE="$SCRIPT_DIR/pathwyse-$ALGO.csv"
 fi
 
-echo "PathWyse reference run — time limit: ${TIME_LIMIT}s"
+# Refuse a file in another column layout (e.g. pathwyse.csv) up front, as
+# compare_pathwyse.py would for each target; it writes this header.
+EXPECTED_HEADER="instance,set,algo,obj,time_s,status,timestamp,machine,pathwyse,note"
+if [[ -f "$OUTFILE" ]]; then
+    have_header="$(grep -v '^#' "$OUTFILE" | grep -m1 . || true)"
+    have_header="${have_header%$'\r'}"  # Python's csv writer ends lines with \r\n
+    if [[ -n "$have_header" && "$have_header" != "$EXPECTED_HEADER" ]]; then
+        echo "Error: $OUTFILE has header '$have_header', expected '$EXPECTED_HEADER'" >&2
+        exit 2
+    fi
+fi
+
+# Detect machine info
+if command -v lscpu >/dev/null; then
+    CPU="$(lscpu | grep 'Model name' | sed 's/.*: *//' | sed 's/  */ /g')"
+else
+    CPU="$(sysctl -n machdep.cpu.brand_string)"
+fi
+if command -v nproc >/dev/null; then
+    NCPU="$(nproc)"
+else
+    NCPU="$(sysctl -n hw.logicalcpu)"
+fi
+MACHINE="$CPU ${NCPU}T"
+
+# The pin setup_pathwyse.sh builds; compare_pathwyse.py refuses any other build.
+PIN="$(sed -n 's/^PATHWYSE_COMMIT="\([0-9a-f]\{40\}\)"$/\1/p' "$SCRIPT_DIR/setup_pathwyse.sh")"
+if [[ -z "$PIN" ]]; then
+    echo "Error: no PATHWYSE_COMMIT pin found in $SCRIPT_DIR/setup_pathwyse.sh" >&2
+    exit 2
+fi
+
+echo "PathWyse reference run — algorithm: $ALGO, time limit: ${TIME_LIMIT}s"
+echo "PathWyse pin: $PIN"
 echo "Output: $OUTFILE"
 echo
 
+# compare_pathwyse.py replaces a target's old rows only after the target has
+# run, so nothing is removed up front. A target with a mismatch exits 1 after
+# writing its rows: run the rest anyway and fail at the end. A refusal before
+# any run (exit 2: an unproven binary, a wrong header, a missing target)
+# stops the whole run, with the rows of the targets before it written.
+STATUS=0
 for target in "${TARGETS[@]}"; do
     echo "--- Running: $target ---"
+    rc=0
     python3 "$SCRIPT_DIR/compare_pathwyse.py" "$target" \
         --time-limit "$TIME_LIMIT" \
+        --algo "$ALGO" \
         --csv "$OUTFILE" \
-        --machine "$MACHINE"
+        --machine "$MACHINE" \
+        --require-pathwyse "$PIN" || rc=$?
+    if [[ $rc -eq 2 ]]; then
+        echo "Error: compare_pathwyse.py refused $target; $OUTFILE is unchanged by it" >&2
+        exit 2
+    elif [[ $rc -ne 0 ]]; then
+        STATUS=1
+    fi
     echo
 done
 
 echo "Done. Results written to $OUTFILE"
+exit "$STATUS"

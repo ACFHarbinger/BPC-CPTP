@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
@@ -19,10 +20,12 @@ namespace detail {
 
 double tour_objective(const Problem& prob, const std::vector<int32_t>& tour) {
     double cost = 0.0;
-    for (size_t i = 0; i + 1 < tour.size(); ++i)
+    for (size_t i = 0; i + 1 < tour.size(); ++i) {
         cost += edge_cost(prob, tour[i], tour[i + 1]);
-    for (size_t i = 1; i + 1 < tour.size(); ++i)
+    }
+    for (size_t i = 1; i + 1 < tour.size(); ++i) {
         cost -= prob.profit(tour[i]);
+    }
     if (prob.is_tour()) {
         // Tour: depot profit counted once (depot is first and last element)
         cost -= prob.profit(prob.source());
@@ -35,13 +38,15 @@ double tour_objective(const Problem& prob, const std::vector<int32_t>& tour) {
 }
 
 void greedy_insert(const Problem& prob, std::vector<int32_t>& tour, std::vector<bool>& in_tour,
-                   double& remaining_cap, const std::vector<int32_t>& order,
+                   Residual& remaining_cap, const std::vector<int32_t>& order,
                    const std::vector<bool>& edge_active) {
     for (int32_t c : order) {
-        if (in_tour[c])
+        if (in_tour[c]) {
             continue;
-        if (prob.demand(c) > remaining_cap)
+        }
+        if (!remaining_cap.fits(prob, c)) {
             continue;
+        }
 
         double best_delta = std::numeric_limits<double>::max();
         size_t best_pos = 0;
@@ -52,12 +57,14 @@ void greedy_insert(const Problem& prob, std::vector<int32_t>& tour, std::vector<
 
             double cost_pc = edge_cost(prob, prev, c, edge_active);
             double cost_cn = edge_cost(prob, c, next, edge_active);
-            if (cost_pc > kBigEdgeCost || cost_cn > kBigEdgeCost)
+            if (cost_pc > kBigEdgeCost || cost_cn > kBigEdgeCost) {
                 continue;
+            }
 
             double cost_pn = edge_cost(prob, prev, next, edge_active);
-            if (cost_pn > kBigEdgeCost)
+            if (cost_pn > kBigEdgeCost) {
                 cost_pn = 0.0;
+            }
 
             double delta = cost_pc + cost_cn - cost_pn;
             if (delta < best_delta) {
@@ -69,25 +76,25 @@ void greedy_insert(const Problem& prob, std::vector<int32_t>& tour, std::vector<
         if (best_pos > 0) {
             tour.insert(tour.begin() + static_cast<ptrdiff_t>(best_pos), c);
             in_tour[c] = true;
-            remaining_cap -= prob.demand(c);
+            remaining_cap.take(prob, c);
         }
     }
 }
 
 int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bool>& in_tour,
-                 double& remaining_cap, const std::vector<bool>& edge_active,
+                 Residual& remaining_cap, const std::vector<bool>& edge_active,
                  int max_iter_per_start) {
     const int32_t n = prob.num_nodes();
     // Minimum size before allowing node drop:
     // tours keep at least [depot, customer, depot] (size 3),
     // paths keep at least [source, target] plus one optional customer (size 3).
-    const int32_t min_drop_size = prob.is_tour() ? 4 : 4;
+    const int32_t min_drop_size = 4;
 
     int iterations = 0;
     for (int iter = 0; iter < max_iter_per_start; ++iter) {
         iterations++;
         bool improved = false;
-        int32_t len = static_cast<int32_t>(tour.size());
+        auto len = static_cast<int32_t>(tour.size());
 
         // --- 2-opt ---
         for (int32_t i = 0; i < len - 2 && !improved; ++i) {
@@ -103,8 +110,9 @@ int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bo
                 }
             }
         }
-        if (improved)
+        if (improved) {
             continue;
+        }
 
         // --- Or-opt (chains of 1, 2, 3) ---
         for (int cl = 1; cl <= 3 && !improved; ++cl) {
@@ -115,8 +123,9 @@ int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bo
                                      edge_cost(prob, tour[i - 1], tour[se + 1], edge_active);
 
                 for (int32_t j = 1; j < len - 1 && !improved; ++j) {
-                    if (j >= i - 1 && j <= se + 1)
+                    if (j >= i - 1 && j <= se + 1) {
                         continue;
+                    }
                     double insert_add = edge_cost(prob, tour[j - 1], tour[i], edge_active) +
                                         edge_cost(prob, tour[se], tour[j], edge_active) -
                                         edge_cost(prob, tour[j - 1], tour[j], edge_active);
@@ -130,25 +139,29 @@ int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bo
                 }
             }
         }
-        if (improved)
+        if (improved) {
             continue;
+        }
 
         // --- Swap (1,1): exchange one visited customer with one unvisited customer
         // ---
         for (int32_t i = 1; i < len - 1 && !improved; ++i) {
             const int32_t out = tour[i];
-            if (out == prob.source() || out == prob.target())
+            if (out == prob.source() || out == prob.target()) {
                 continue;
+            }
 
             for (int32_t in = 0; in < n && !improved; ++in) {
-                if (in_tour[in])
+                if (in_tour[in]) {
                     continue;
-                if (in == prob.source() || in == prob.target())
+                }
+                if (in == prob.source() || in == prob.target()) {
                     continue;
+                }
 
-                const double new_remaining = remaining_cap + prob.demand(out) - prob.demand(in);
-                if (new_remaining < -kLsEpsImprove)
+                if (!remaining_cap.fits_swap(prob, out, in, kLsEpsImprove)) {
                     continue;
+                }
 
                 const double old_prev = edge_cost(prob, tour[i - 1], out, edge_active);
                 const double old_next = edge_cost(prob, out, tour[i + 1], edge_active);
@@ -165,13 +178,14 @@ int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bo
                     tour[i] = in;
                     in_tour[out] = false;
                     in_tour[in] = true;
-                    remaining_cap = new_remaining;
+                    remaining_cap.swap(prob, out, in);
                     improved = true;
                 }
             }
         }
-        if (improved)
+        if (improved) {
             continue;
+        }
 
         // --- Node drop ---
         for (int32_t i = 1; i < len - 1 && len >= min_drop_size && !improved; ++i) {
@@ -182,19 +196,22 @@ int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bo
             if (save - prob.profit(c) > kLsEpsImprove) {
                 tour.erase(tour.begin() + i);
                 in_tour[c] = false;
-                remaining_cap += prob.demand(c);
+                remaining_cap.give(prob, c);
                 improved = true;
             }
         }
-        if (improved)
+        if (improved) {
             continue;
+        }
 
         // --- Node add ---
         for (int32_t c = 0; c < n && !improved; ++c) {
-            if (in_tour[c])
+            if (in_tour[c]) {
                 continue;
-            if (prob.demand(c) > remaining_cap)
+            }
+            if (!remaining_cap.fits(prob, c)) {
                 continue;
+            }
 
             double best_delta = kLsEpsImprove;
             size_t best_pos = 0;
@@ -202,11 +219,13 @@ int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bo
             for (size_t pos = 1; pos < tour.size(); ++pos) {
                 double cost_pc = edge_cost(prob, tour[pos - 1], c, edge_active);
                 double cost_cn = edge_cost(prob, c, tour[pos], edge_active);
-                if (cost_pc > kBigEdgeCost || cost_cn > kBigEdgeCost)
+                if (cost_pc > kBigEdgeCost || cost_cn > kBigEdgeCost) {
                     continue;
+                }
                 double cost_pn = edge_cost(prob, tour[pos - 1], tour[pos], edge_active);
-                if (cost_pn > kBigEdgeCost)
+                if (cost_pn > kBigEdgeCost) {
                     cost_pn = 0.0;
+                }
 
                 double delta = cost_pc + cost_cn - cost_pn - prob.profit(c);
                 if (delta < best_delta) {
@@ -218,73 +237,80 @@ int local_search(const Problem& prob, std::vector<int32_t>& tour, std::vector<bo
             if (best_pos > 0) {
                 tour.insert(tour.begin() + static_cast<ptrdiff_t>(best_pos), c);
                 in_tour[c] = true;
-                remaining_cap -= prob.demand(c);
+                remaining_cap.take(prob, c);
                 improved = true;
             }
         }
 
-        if (!improved)
+        if (!improved) {
             break;
+        }
     }
     return iterations;
 }
 
 bool init_seed_state(const Problem& prob, std::span<const int32_t> tour, std::vector<bool>& in_tour,
-                     double& remaining_cap) {
+                     Residual& remaining_cap) {
     const int32_t n = prob.num_nodes();
     const int32_t source = prob.source();
     const int32_t target = prob.target();
     in_tour.assign(static_cast<size_t>(n), false);
     for (int32_t v : tour) {
-        if (v < 0 || v >= n)
+        if (v < 0 || v >= n) {
             return false;
+        }
         in_tour[v] = true;
     }
 
-    remaining_cap = prob.capacity() - prob.demand(source);
-    if (!prob.is_tour())
-        remaining_cap -= prob.demand(target);
-    if (remaining_cap < -kLsEpsImprove)
+    remaining_cap = Residual(prob);
+    if (!remaining_cap.at_least(-kLsEpsImprove)) {
         return false;
+    }
 
     for (size_t i = 1; i + 1 < tour.size(); ++i) {
         const int32_t v = tour[i];
-        if (v != source && v != target)
-            remaining_cap -= prob.demand(v);
+        if (v != source && v != target) {
+            remaining_cap.take(prob, v);
+        }
     }
-    return remaining_cap >= -kLsEpsImprove;
+    return remaining_cap.at_least(-kLsEpsImprove);
 }
 
 bool perturb_swap_kick(const Problem& prob, std::vector<int32_t>& tour, std::vector<bool>& in_tour,
-                       double& remaining_cap, const std::vector<bool>& edge_active,
+                       Residual& remaining_cap, const std::vector<bool>& edge_active,
                        int32_t start_index, int32_t round_index) {
     const int32_t n = prob.num_nodes();
     const int32_t source = prob.source();
     const int32_t target = prob.target();
-    const int32_t len = static_cast<int32_t>(tour.size());
+    const auto len = static_cast<int32_t>(tour.size());
 
     std::vector<int32_t> in_positions;
     in_positions.reserve(tour.size());
     for (int32_t pos = 1; pos + 1 < len; ++pos) {
         const int32_t v = tour[pos];
-        if (v == source || v == target)
+        if (v == source || v == target) {
             continue;
+        }
         in_positions.push_back(pos);
     }
-    if (in_positions.empty())
+    if (in_positions.empty()) {
         return false;
+    }
 
     std::vector<int32_t> out_nodes;
     out_nodes.reserve(static_cast<size_t>(n));
     for (int32_t c = 0; c < n; ++c) {
-        if (in_tour[c])
+        if (in_tour[c]) {
             continue;
-        if (c == source || c == target)
+        }
+        if (c == source || c == target) {
             continue;
+        }
         out_nodes.push_back(c);
     }
-    if (out_nodes.empty())
+    if (out_nodes.empty()) {
         return false;
+    }
 
     for (int32_t trial = 0; trial < kKickTrials; ++trial) {
         const uint64_t key =
@@ -295,19 +321,20 @@ bool perturb_swap_kick(const Problem& prob, std::vector<int32_t>& tour, std::vec
             out_nodes[static_cast<size_t>((key >> 32) % static_cast<uint64_t>(out_nodes.size()))];
         const int32_t out = tour[pos];
 
-        const double new_remaining = remaining_cap + prob.demand(out) - prob.demand(in);
-        if (new_remaining < -kLsEpsImprove)
+        if (!remaining_cap.fits_swap(prob, out, in, kLsEpsImprove)) {
             continue;
+        }
 
         const double c1 = edge_cost(prob, tour[pos - 1], in, edge_active);
         const double c2 = edge_cost(prob, in, tour[pos + 1], edge_active);
-        if (c1 > kBigEdgeCost || c2 > kBigEdgeCost)
+        if (c1 > kBigEdgeCost || c2 > kBigEdgeCost) {
             continue;
+        }
 
         tour[pos] = in;
         in_tour[out] = false;
         in_tour[in] = true;
-        remaining_cap = new_remaining;
+        remaining_cap.swap(prob, out, in);
         return true;
     }
     return false;
@@ -316,9 +343,10 @@ bool perturb_swap_kick(const Problem& prob, std::vector<int32_t>& tour, std::vec
 bool perturb_relocate_kick(const Problem& prob, std::vector<int32_t>& tour,
                            const std::vector<bool>& edge_active, int32_t start_index,
                            int32_t round_index) {
-    const int32_t len = static_cast<int32_t>(tour.size());
-    if (len <= 3)
+    const auto len = static_cast<int32_t>(tour.size());
+    if (len <= 3) {
         return false;
+    }
     const int32_t interior_count = len - 2;
 
     for (int32_t trial = 0; trial < kKickTrials; ++trial) {
@@ -326,16 +354,18 @@ bool perturb_relocate_kick(const Problem& prob, std::vector<int32_t>& tour,
             deterministic_kick_key(start_index, round_index, trial, 0x94d049bb133111ebull);
         const int32_t from = 1 + static_cast<int32_t>(key % static_cast<uint64_t>(interior_count));
         const int32_t to = 1 + static_cast<int32_t>((key >> 32) % static_cast<uint64_t>(len - 1));
-        if (to == from || to == from + 1)
+        if (to == from || to == from + 1) {
             continue;
+        }
 
         std::vector<int32_t> moved = tour;
         const int32_t node = moved[from];
         moved.erase(moved.begin() + from);
         const int32_t ins = (to > from) ? to - 1 : to;
         moved.insert(moved.begin() + ins, node);
-        if (!seed_uses_active_edges(prob, moved, edge_active))
+        if (!seed_uses_active_edges(prob, moved, edge_active)) {
             continue;
+        }
 
         tour = std::move(moved);
         return true;
@@ -350,7 +380,6 @@ std::pair<std::vector<int32_t>, double> single_restart(const Problem& prob,
     const int32_t n = prob.num_nodes();
     const int32_t source = prob.source();
     const int32_t target = prob.target();
-    const double Q = prob.capacity();
     const bool is_tour = prob.is_tour();
 
     // Initialize: tour for closed loop, path for open s-t
@@ -366,11 +395,8 @@ std::pair<std::vector<int32_t>, double> single_restart(const Problem& prob,
     }
     // Mandatory endpoints consume capacity too: depot once for tours,
     // source+target for paths.
-    double remaining_cap = Q - prob.demand(source);
-    if (!is_tour)
-        remaining_cap -= prob.demand(target);
-
-    if (remaining_cap < 0.0) {
+    Residual remaining_cap(prob);
+    if (!remaining_cap.at_least(0.0)) {
         return {std::move(tour), kNoSolution};
     }
 
@@ -386,26 +412,28 @@ std::pair<std::vector<int32_t>, double> single_restart(const Problem& prob,
         double bd = std::numeric_limits<double>::max();
         int32_t bn = -1;
         for (int32_t c : customers) {
-            if (in_tour[c])
+            if (in_tour[c]) {
                 continue;
-            if (prob.demand(c) > remaining_cap)
+            }
+            if (!remaining_cap.fits(prob, c)) {
                 continue;
+            }
             double best_delta = std::numeric_limits<double>::max();
             for (size_t pos = 0; pos + 1 < tour.size(); ++pos) {
                 double delta = edge_cost(prob, tour[pos], c, edge_active) +
                                edge_cost(prob, c, tour[pos + 1], edge_active) -
                                edge_cost(prob, tour[pos], tour[pos + 1], edge_active) -
                                prob.profit(c);
-                if (delta < best_delta)
-                    best_delta = delta;
+                best_delta = std::min(delta, best_delta);
             }
             if (best_delta < bd) {
                 bd = best_delta;
                 bn = c;
             }
         }
-        if (bn < 0)
+        if (bn < 0) {
             break;
+        }
         size_t best_pos = 1;
         double best_delta = std::numeric_limits<double>::max();
         for (size_t pos = 0; pos + 1 < tour.size(); ++pos) {
@@ -419,7 +447,7 @@ std::pair<std::vector<int32_t>, double> single_restart(const Problem& prob,
         }
         tour.insert(tour.begin() + static_cast<ptrdiff_t>(best_pos), bn);
         in_tour[bn] = true;
-        remaining_cap -= prob.demand(bn);
+        remaining_cap.take(prob, bn);
     }
 
     if (tour.size() > 2) {
@@ -437,25 +465,27 @@ std::vector<int32_t> fallback_feasible(const Problem& prob, const std::vector<bo
     const int32_t target = prob.target();
     const bool is_tour = prob.is_tour();
 
-    double remaining_cap = prob.capacity() - prob.demand(source);
-    if (!is_tour)
-        remaining_cap -= prob.demand(target);
-    if (remaining_cap < 0.0)
+    const Residual remaining_cap(prob);
+    if (!remaining_cap.at_least(0.0)) {
         return {};
+    }
 
     constexpr double kBig = 1e15;
     if (is_tour) {
         int32_t best = -1;
         double best_obj = kNoSolution;
         for (int32_t c = 0; c < n; ++c) {
-            if (c == source)
+            if (c == source) {
                 continue;
-            if (prob.demand(c) > remaining_cap)
+            }
+            if (!remaining_cap.fits(prob, c)) {
                 continue;
+            }
             const double c1 = edge_cost(prob, source, c, edge_active);
             const double c2 = edge_cost(prob, c, source, edge_active);
-            if (c1 > kBig || c2 > kBig)
+            if (c1 > kBig || c2 > kBig) {
                 continue;
+            }
             const std::vector<int32_t> cand = {source, c, source};
             const double obj = tour_objective(prob, cand);
             if (obj < best_obj) {
@@ -463,26 +493,31 @@ std::vector<int32_t> fallback_feasible(const Problem& prob, const std::vector<bo
                 best = c;
             }
         }
-        if (best >= 0)
+        if (best >= 0) {
             return {source, best, source};
+        }
         return {};
     }
 
     const double direct = edge_cost(prob, source, target, edge_active);
-    if (direct <= kBig)
+    if (direct <= kBig) {
         return {source, target};
+    }
 
     int32_t best = -1;
     double best_obj = kNoSolution;
     for (int32_t c = 0; c < n; ++c) {
-        if (c == source || c == target)
+        if (c == source || c == target) {
             continue;
-        if (prob.demand(c) > remaining_cap)
+        }
+        if (!remaining_cap.fits(prob, c)) {
             continue;
+        }
         const double c1 = edge_cost(prob, source, c, edge_active);
         const double c2 = edge_cost(prob, c, target, edge_active);
-        if (c1 > kBig || c2 > kBig)
+        if (c1 > kBig || c2 > kBig) {
             continue;
+        }
         const std::vector<int32_t> cand = {source, c, target};
         const double obj = tour_objective(prob, cand);
         if (obj < best_obj) {
@@ -490,8 +525,9 @@ std::vector<int32_t> fallback_feasible(const Problem& prob, const std::vector<bo
             best = c;
         }
     }
-    if (best >= 0)
+    if (best >= 0) {
         return {source, best, target};
+    }
     return {};
 }
 
@@ -502,35 +538,54 @@ std::vector<TourCandidate> enumerate_small_seed_candidates(const Problem& prob,
     const int32_t target = prob.target();
     const bool is_tour = prob.is_tour();
 
-    double base_remaining = prob.capacity() - prob.demand(source);
-    if (!is_tour)
-        base_remaining -= prob.demand(target);
-    if (base_remaining < 0.0)
+    const Residual base_remaining(prob);
+    if (!base_remaining.at_least(0.0)) {
         return {};
+    }
+    const int32_t num_rows = prob.num_capacities();
 
     std::vector<TourCandidate> candidates;
     candidates.reserve(static_cast<size_t>(customers.size()) * customers.size());
 
-    auto try_seed = [&](std::vector<int32_t> seed, double used_demand) {
-        if (used_demand > base_remaining + 1e-9)
+    // The seed's customers a and b (-1 for none) fit under every row.
+    auto seed_fits = [&](int32_t a, int32_t b) {
+        for (int32_t k = 0; k < num_rows; ++k) {
+            double used = 0.0;
+            if (a >= 0) {
+                used = prob.demand(k, a);
+            }
+            if (b >= 0) {
+                used += prob.demand(k, b);
+            }
+            if (used > base_remaining[k] + 1e-9) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    auto try_seed = [&](std::vector<int32_t> seed, bool fits) {
+        if (!fits) {
             return;
-        if (!seed_uses_active_edges(prob, seed, edge_active))
+        }
+        if (!seed_uses_active_edges(prob, seed, edge_active)) {
             return;
+        }
         candidates.push_back(TourCandidate{.tour = std::move(seed), .objective = kNoSolution});
     };
 
     // Path-only zero-customer seed.
     if (!is_tour) {
-        try_seed({source, target}, 0.0);
+        try_seed({source, target}, seed_fits(-1, -1));
     }
 
     // All single-customer seeds.
     for (int32_t c : customers) {
-        double used = prob.demand(c);
+        const bool fits = seed_fits(c, -1);
         if (is_tour) {
-            try_seed({source, c, source}, used);
+            try_seed({source, c, source}, fits);
         } else {
-            try_seed({source, c, target}, used);
+            try_seed({source, c, target}, fits);
         }
     }
 
@@ -539,13 +594,13 @@ std::vector<TourCandidate> enumerate_small_seed_candidates(const Problem& prob,
         const int32_t a = customers[i];
         for (size_t j = i + 1; j < customers.size(); ++j) {
             const int32_t b = customers[j];
-            const double used = prob.demand(a) + prob.demand(b);
+            const bool fits = seed_fits(a, b);
             if (is_tour) {
-                try_seed({source, a, b, source}, used);
-                try_seed({source, b, a, source}, used);
+                try_seed({source, a, b, source}, fits);
+                try_seed({source, b, a, source}, fits);
             } else {
-                try_seed({source, a, b, target}, used);
-                try_seed({source, b, a, target}, used);
+                try_seed({source, a, b, target}, fits);
+                try_seed({source, b, a, target}, fits);
             }
         }
     }
@@ -553,13 +608,12 @@ std::vector<TourCandidate> enumerate_small_seed_candidates(const Problem& prob,
     for (auto& cand : candidates) {
         cand.objective = tour_objective(prob, cand.tour);
     }
-    std::stable_sort(candidates.begin(), candidates.end(),
-                     [](const TourCandidate& a, const TourCandidate& b) {
-                         if (std::abs(a.objective - b.objective) > 1e-12) {
-                             return a.objective < b.objective;
-                         }
-                         return a.tour < b.tour;
-                     });
+    std::ranges::stable_sort(candidates, [](const TourCandidate& a, const TourCandidate& b) {
+        if (std::abs(a.objective - b.objective) > 1e-12) {
+            return a.objective < b.objective;
+        }
+        return a.tour < b.tour;
+    });
     return candidates;
 }
 
@@ -605,20 +659,27 @@ void validate_tour_or_throw(const Problem& prob, std::span<const int32_t> tour) 
         x_values[static_cast<size_t>(e)] += 1.0;
     }
 
-    double used = prob.demand(source);
-    if (!prob.is_tour())
-        used += prob.demand(target);
     std::vector<double> y_values(static_cast<size_t>(n), 0.0);
     y_values[static_cast<size_t>(source)] = 1.0;
     y_values[static_cast<size_t>(target)] = 1.0;
     for (int32_t v = 0; v < n; ++v) {
         if (seen[static_cast<size_t>(v)]) {
-            used += prob.demand(v);
             y_values[static_cast<size_t>(v)] = 1.0;
         }
     }
-    if (used > prob.capacity() + kLsEpsImprove) {
-        throw std::runtime_error("Heuristic produced invalid route: capacity violation");
+    for (int32_t k = 0; k < prob.num_capacities(); ++k) {
+        double used = prob.demand(k, source);
+        if (!prob.is_tour()) {
+            used += prob.demand(k, target);
+        }
+        for (int32_t v = 0; v < n; ++v) {
+            if (seen[static_cast<size_t>(v)]) {
+                used += prob.demand(k, v);
+            }
+        }
+        if (used > prob.capacity(k) + kLsEpsImprove) {
+            throw std::runtime_error("Heuristic produced invalid route: capacity violation");
+        }
     }
 
     // Reuse the solver's incumbent SEC validator for consistency.
@@ -643,12 +704,14 @@ std::vector<double> tour_to_solution(const Problem& prob, const std::vector<int3
     sol[m + target] = 1.0;
 
     if (static_cast<int32_t>(tour.size()) >= min_valid_size) {
-        for (size_t i = 1; i + 1 < tour.size(); ++i)
+        for (size_t i = 1; i + 1 < tour.size(); ++i) {
             sol[m + tour[i]] = 1.0;
+        }
         for (size_t i = 0; i + 1 < tour.size(); ++i) {
             int32_t e = find_edge(g, tour[i], tour[i + 1]);
-            if (e >= 0)
+            if (e >= 0) {
                 sol[e] += 1.0;
+            }
         }
     }
     return sol;
@@ -673,8 +736,9 @@ ReducedGraph reduce_lp_threshold(const Problem& prob, std::span<const double> x_
 
     // Activate nodes with high y-value
     for (int32_t i = 0; i < n; ++i) {
-        if (y_lp[i] > node_threshold)
+        if (y_lp[i] > node_threshold) {
             rg.node_active[i] = true;
+        }
     }
 
     // Activate edges above threshold or incident to active nodes
@@ -721,8 +785,9 @@ ReducedGraph reduce_rins(const Problem& prob, std::span<const double> x_lp,
 
     // Activate nodes from incumbent or LP
     for (int32_t i = 0; i < n; ++i) {
-        if (incumbent[m + i] > 0.5 || y_lp[i] > 0.5)
+        if (incumbent[m + i] > 0.5 || y_lp[i] > 0.5) {
             rg.node_active[i] = true;
+        }
     }
 
     return rg;
@@ -781,8 +846,9 @@ std::vector<bool> build_edge_activity_from_bounds(const Problem& prob,
                 inactive++;
             }
         }
-        if (inactive > 0)
+        if (inactive > 0) {
             return edge_active;
+        }
     }
     return {};
 }
@@ -798,10 +864,9 @@ ConstructionPool build_construction_pool(const Problem& prob, int max_candidates
     const int32_t n = prob.num_nodes();
     const int32_t source = prob.source();
     const int32_t target = prob.target();
-    const double Q = prob.capacity();
     std::vector<int32_t> customers;
     for (int32_t i = 0; i < n; ++i) {
-        if (i != source && i != target && prob.demand(i) <= Q) {
+        if (i != source && i != target && prob.fits_alone(i)) {
             customers.push_back(i);
         }
     }
@@ -821,13 +886,11 @@ ConstructionPool build_construction_pool(const Problem& prob, int max_candidates
     return pool;
 }
 
-HeuristicResult run_local_search_from_pool(const Problem& prob, const ConstructionPool& pool,
-                                           int num_starts, int ls_max_iter_per_start,
-                                           int32_t max_workers,
-                                           const std::vector<bool>& edge_active_override,
-                                           const WarmStartProgressOptions* progress_opts,
-                                           const WarmStartProgressCallback& progress_cb,
-                                           bool reuse_candidates_for_starts) {
+HeuristicResult run_local_search_from_pool(
+    const Problem& prob, const ConstructionPool& pool, int num_starts, int ls_max_iter_per_start,
+    int32_t max_workers, const std::vector<bool>& edge_active_override,
+    const WarmStartProgressOptions* progress_opts, const WarmStartProgressCallback& progress_cb,
+    bool reuse_candidates_for_starts, std::chrono::steady_clock::time_point deadline) {
     if (pool.candidates.empty()) {
         return {{}, detail::kNoSolution};
     }
@@ -856,6 +919,10 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
     double progress_best_objective = detail::kNoSolution;
     std::mutex progress_emit_mu;
     int32_t last_emitted_starts = -1;
+    const bool has_deadline = deadline != std::chrono::steady_clock::time_point::max();
+    auto past_deadline = [&] {
+        return has_deadline && std::chrono::steady_clock::now() >= deadline;
+    };
 
     auto build_progress_snapshot = [&](bool final) -> WarmStartProgressSnapshot {
         WarmStartProgressSnapshot snap;
@@ -864,7 +931,7 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
         snap.ls_iterations_total = ls_iterations_total.load(std::memory_order_relaxed);
         snap.ub_improvements = ub_improvements.load(std::memory_order_relaxed);
         {
-            std::lock_guard<std::mutex> lock(progress_best_mu);
+            std::scoped_lock lock(progress_best_mu);
             snap.best_objective = progress_best_objective;
         }
         snap.final = final;
@@ -872,12 +939,14 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
     };
 
     auto emit_progress = [&](bool final) {
-        if (!progress_enabled)
+        if (!progress_enabled) {
             return;
+        }
         const auto snap = build_progress_snapshot(final);
-        std::lock_guard<std::mutex> lock(progress_emit_mu);
-        if (!final && snap.starts_done <= last_emitted_starts)
+        std::scoped_lock lock(progress_emit_mu);
+        if (!final && snap.starts_done <= last_emitted_starts) {
             return;
+        }
         last_emitted_starts = snap.starts_done;
         progress_cb(snap);
     };
@@ -896,8 +965,9 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
         if (progress_enabled && report_every > 0) {
             while (true) {
                 int64_t milestone = next_report_milestone.load(std::memory_order_relaxed);
-                if (done_after < milestone)
+                if (done_after < milestone) {
                     break;
+                }
                 if (next_report_milestone.compare_exchange_weak(milestone, milestone + report_every,
                                                                 std::memory_order_relaxed,
                                                                 std::memory_order_relaxed)) {
@@ -917,9 +987,13 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
         0, num_threads,
         [&](int) {
             while (true) {
+                if (past_deadline()) {
+                    break;  // out of time: no new start (#143)
+                }
                 const int32_t i = next_start.fetch_add(1, std::memory_order_relaxed);
-                if (i >= starts)
+                if (i >= starts) {
                     break;
+                }
 
                 bool ub_improved = false;
                 int64_t ls_iters_for_start = 0;
@@ -935,14 +1009,15 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
                 }
 
                 std::vector<bool> in_tour;
-                double remaining_cap = 0.0;
+                detail::Residual remaining_cap;
                 if (!detail::init_seed_state(prob, tour, in_tour, remaining_cap)) {
                     improved[static_cast<size_t>(i)] = detail::TourCandidate{};
                     finalize_start(false, ls_iters_for_start);
                     continue;
                 }
 
-                // Deterministic contract:
+                // Deterministic contract (without a deadline, which stops
+                // starts and rounds at wall-clock time, #143):
                 // - fixed move order in local_search()
                 // - fixed number of ILS rounds
                 // - deterministic kick candidate order derived from (start, round)
@@ -952,9 +1027,12 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
                                                  .objective = detail::tour_objective(prob, tour)};
 
                 for (int32_t round = 0; round < detail::kIlsRounds; ++round) {
+                    if (past_deadline()) {
+                        break;  // out of time: keep the best tour so far (#143)
+                    }
                     std::vector<int32_t> kicked = best_local.tour;
                     std::vector<bool> kicked_in_tour;
-                    double kicked_remaining_cap = 0.0;
+                    detail::Residual kicked_remaining_cap;
                     if (!detail::init_seed_state(prob, kicked, kicked_in_tour,
                                                  kicked_remaining_cap)) {
                         break;
@@ -983,7 +1061,7 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
 
                 improved[static_cast<size_t>(i)] = std::move(best_local);
                 if (std::isfinite(improved[static_cast<size_t>(i)].objective)) {
-                    std::lock_guard<std::mutex> lock(progress_best_mu);
+                    std::scoped_lock lock(progress_best_mu);
                     if (!std::isfinite(progress_best_objective) ||
                         improved[static_cast<size_t>(i)].objective + detail::kLsEpsTie <
                             progress_best_objective) {
@@ -999,8 +1077,9 @@ HeuristicResult run_local_search_from_pool(const Problem& prob, const Constructi
 
     detail::TourCandidate best;
     for (const auto& cand : improved) {
-        if (cand.tour.empty())
+        if (cand.tour.empty()) {
             continue;
+        }
         if (!std::isfinite(best.objective) || cand.objective + detail::kLsEpsTie < best.objective ||
             (std::abs(cand.objective - best.objective) <= detail::kLsEpsTie &&
              cand.tour < best.tour)) {
@@ -1019,8 +1098,8 @@ HeuristicResult build_initial_solution(const Problem& prob, int num_restarts, do
                                        double upper_bound, int32_t max_workers) {
     (void)time_budget_ms;  // deterministic-only workflow
 
-    const int32_t candidate_cap =
-        std::max<int32_t>(1, std::max<int32_t>(num_restarts, (max_workers > 0 ? max_workers : 1)));
+    const auto candidate_cap =
+        std::max<int32_t>({1, num_restarts, (max_workers > 0 ? max_workers : 1)});
     auto pool = build_construction_pool(prob, candidate_cap, fwd_bounds, bwd_bounds, correction,
                                         upper_bound);
     auto construction = best_construction_solution(prob, pool);
@@ -1041,37 +1120,54 @@ HeuristicResult lp_guided_heuristic(const Problem& prob, std::span<const double>
                                     double time_budget_ms, int strategy, int max_restarts,
                                     uint32_t restart_seed, double lpg_edge_threshold,
                                     double lpg_node_threshold, double lpg_lp_threshold,
-                                    double lpg_seed_threshold) {
+                                    double lpg_seed_threshold, int32_t num_threads) {
     const int32_t n = prob.num_nodes();
     const int32_t source = prob.source();
     const int32_t target = prob.target();
-    const double Q = prob.capacity();
-    (void)time_budget_ms;  // deterministic-only workflow
+    // A positive budget is a deadline from this call on: no restart starts,
+    // and no ILS round, once it has passed (as run_local_search_from_pool,
+    // #143). Without one (0, the default) the work is fixed and the result
+    // deterministic (#217). A budget past kMaxBudgetMs (about 30 years),
+    // whose deadline the clock could not hold, is no limit either.
+    constexpr double kMaxBudgetMs = 1e12;
+    const auto call_start = std::chrono::steady_clock::now();
+    const bool has_deadline = time_budget_ms > 0.0 && time_budget_ms < kMaxBudgetMs;
+    const auto deadline =
+        has_deadline ? call_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                        std::chrono::duration<double, std::milli>(time_budget_ms))
+                     : std::chrono::steady_clock::time_point::max();
+    auto past_deadline = [&] {
+        return has_deadline && std::chrono::steady_clock::now() >= deadline;
+    };
 
     // Build reduced graphs for selected strategies
     std::vector<ReducedGraph> graphs;
-    if (strategy == 0 || strategy == 1)
+    if (strategy == 0 || strategy == 1) {
         graphs.push_back(
             reduce_lp_threshold(prob, x_lp, y_lp, lpg_edge_threshold, lpg_node_threshold));
-    if (strategy == 0 || strategy == 2)
+    }
+    if (strategy == 0 || strategy == 2) {
         graphs.push_back(reduce_rins(prob, x_lp, y_lp, incumbent, lpg_lp_threshold));
-    if (strategy == 0 || strategy == 3)
+    }
+    if (strategy == 0 || strategy == 3) {
         graphs.push_back(reduce_neighborhood(prob, x_lp, y_lp, lpg_seed_threshold));
+    }
 
     std::vector<const ReducedGraph*> strategies;
     strategies.reserve(graphs.size());
-    for (auto& g : graphs)
+    for (auto& g : graphs) {
         strategies.push_back(&g);
+    }
     const int num_strategies = static_cast<int>(strategies.size());
-    if (num_strategies == 0)
+    if (num_strategies == 0) {
         return {{}, detail::kNoSolution};
+    }
 
     // Build customer lists per strategy (only active nodes)
     std::vector<std::vector<int32_t>> strategy_customers(num_strategies);
     for (int s = 0; s < num_strategies; ++s) {
         for (int32_t i = 0; i < n; ++i) {
-            if (i != source && i != target && strategies[s]->node_active[i] &&
-                prob.demand(i) <= Q) {
+            if (i != source && i != target && strategies[s]->node_active[i] && prob.fits_alone(i)) {
                 strategy_customers[s].push_back(i);
             }
         }
@@ -1081,9 +1177,10 @@ HeuristicResult lp_guided_heuristic(const Problem& prob, std::span<const double>
     // profit/demand
     auto make_lp_order = [&](const std::vector<int32_t>& customers) {
         auto order = customers;
-        std::sort(order.begin(), order.end(), [&](int32_t a, int32_t b) {
-            if (std::abs(y_lp[a] - y_lp[b]) > 1e-6)
+        std::ranges::sort(order, [&](int32_t a, int32_t b) {
+            if (std::abs(y_lp[a] - y_lp[b]) > 1e-6) {
                 return y_lp[a] > y_lp[b];
+            }
             double ra = prob.demand(a) > 0 ? prob.profit(a) / prob.demand(a) : prob.profit(a);
             double rb = prob.demand(b) > 0 ? prob.profit(b) / prob.demand(b) : prob.profit(b);
             return ra > rb;
@@ -1103,57 +1200,66 @@ HeuristicResult lp_guided_heuristic(const Problem& prob, std::span<const double>
     };
     std::vector<RestartResult> results(static_cast<size_t>(total_restarts));
 
-    parallel::parallel_for(0, total_restarts, [&](int r) {
-        const int strat = r % num_strategies;
-        const auto& customers = strategy_customers[strat];
-        const auto& ea = strategies[strat]->edge_active;
-
-        std::vector<int32_t> order;
-        if (r < num_strategies) {
-            order = make_lp_order(customers);
-        } else {
-            order = customers;
-            std::mt19937 rng(restart_seed + static_cast<uint32_t>(r));
-            std::shuffle(order.begin(), order.end(), rng);
-        }
-
-        auto [tour, obj] = detail::single_restart(prob, customers, order, ea);
-        if (tour.empty() || !std::isfinite(obj)) {
-            results[static_cast<size_t>(r)] = {std::move(tour), obj};
-            return;
-        }
-
-        detail::TourCandidate best_local{.tour = std::move(tour), .objective = obj};
-
-        const int32_t ils_start = static_cast<int32_t>(restart_seed + static_cast<uint32_t>(r));
-        for (int32_t round = 0; round < detail::kIlsRounds; ++round) {
-            std::vector<int32_t> kicked = best_local.tour;
-            std::vector<bool> kicked_in_tour;
-            double kicked_remaining_cap = 0.0;
-            if (!detail::init_seed_state(prob, kicked, kicked_in_tour, kicked_remaining_cap)) {
-                break;
+    parallel::parallel_for(
+        0, total_restarts,
+        [&](int r) {
+            if (past_deadline()) {
+                return;  // out of time: no new restart (#217)
             }
-            if (!detail::perturb_deterministic(prob, kicked, kicked_in_tour, kicked_remaining_cap,
-                                               ea, ils_start, round)) {
-                continue;
-            }
-            // Recompute state from perturbed route before local search.
-            if (!detail::init_seed_state(prob, kicked, kicked_in_tour, kicked_remaining_cap)) {
-                continue;
-            }
-            detail::local_search(prob, kicked, kicked_in_tour, kicked_remaining_cap, ea,
-                                 kDefaultLsMaxIterPerStart);
-            const double kicked_obj = detail::tour_objective(prob, kicked);
-            if (kicked_obj + detail::kLsEpsTie < best_local.objective ||
-                (std::abs(kicked_obj - best_local.objective) <= detail::kLsEpsTie &&
-                 kicked < best_local.tour)) {
-                best_local.tour = std::move(kicked);
-                best_local.objective = kicked_obj;
-            }
-        }
+            const int strat = r % num_strategies;
+            const auto& customers = strategy_customers[strat];
+            const auto& ea = strategies[strat]->edge_active;
 
-        results[static_cast<size_t>(r)] = {std::move(best_local.tour), best_local.objective};
-    });
+            std::vector<int32_t> order;
+            if (r < num_strategies) {
+                order = make_lp_order(customers);
+            } else {
+                order = customers;
+                std::mt19937 rng(restart_seed + static_cast<uint32_t>(r));
+                std::shuffle(order.begin(), order.end(), rng);
+            }
+
+            auto [tour, obj] = detail::single_restart(prob, customers, order, ea);
+            if (tour.empty() || !std::isfinite(obj)) {
+                results[static_cast<size_t>(r)] = {std::move(tour), obj};
+                return;
+            }
+
+            detail::TourCandidate best_local{.tour = std::move(tour), .objective = obj};
+
+            const auto ils_start = static_cast<int32_t>(restart_seed + static_cast<uint32_t>(r));
+            for (int32_t round = 0; round < detail::kIlsRounds; ++round) {
+                if (past_deadline()) {
+                    break;  // out of time: keep the best tour so far (#217)
+                }
+                std::vector<int32_t> kicked = best_local.tour;
+                std::vector<bool> kicked_in_tour;
+                detail::Residual kicked_remaining_cap;
+                if (!detail::init_seed_state(prob, kicked, kicked_in_tour, kicked_remaining_cap)) {
+                    break;
+                }
+                if (!detail::perturb_deterministic(prob, kicked, kicked_in_tour,
+                                                   kicked_remaining_cap, ea, ils_start, round)) {
+                    continue;
+                }
+                // Recompute state from perturbed route before local search.
+                if (!detail::init_seed_state(prob, kicked, kicked_in_tour, kicked_remaining_cap)) {
+                    continue;
+                }
+                detail::local_search(prob, kicked, kicked_in_tour, kicked_remaining_cap, ea,
+                                     kDefaultLsMaxIterPerStart);
+                const double kicked_obj = detail::tour_objective(prob, kicked);
+                if (kicked_obj + detail::kLsEpsTie < best_local.objective ||
+                    (std::abs(kicked_obj - best_local.objective) <= detail::kLsEpsTie &&
+                     kicked < best_local.tour)) {
+                    best_local.tour = std::move(kicked);
+                    best_local.objective = kicked_obj;
+                }
+            }
+
+            results[static_cast<size_t>(r)] = {std::move(best_local.tour), best_local.objective};
+        },
+        num_threads);
 
     double best_obj = detail::kNoSolution;
     std::vector<int32_t> best_tour;

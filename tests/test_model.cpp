@@ -1,17 +1,30 @@
+#include "core/io.h"
 #include "core/problem.h"
 #include "heuristic/primal_heuristic.h"
+#include "Highs.h"
+#include "model/highs_bridge.h"
 #include "model/model.h"
+#include "model/options.h"
+#include "util/logger.h"
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <iostream>
 #include <limits>
 #include <mutex>
+#include <regex>
+#include <sstream>
 #include <stdexcept>
+#include <string>
+#include <vector>
 
 using Catch::Matchers::WithinAbs;
 
-static const cptp::SolverOptions quiet = {
+static const cptp::SolverOptions kQuiet = {
     {"time_limit", "30"},
     {"output_flag", "false"},
 };
@@ -63,11 +76,58 @@ TEST_CASE("Model solves trivial 3-node instance", "[model]") {
     std::vector<double> demands = {0.0, 2.0, 3.0};
     model.add_capacity_resource(demands, 5.0);
 
-    auto result = model.solve(quiet);
+    auto result = model.solve(kQuiet);
 
     REQUIRE(result.has_solution());
     // Raw HiGHS objective: cost - profit (minimization)
     REQUIRE(result.objective <= 0.0);
+}
+
+TEST_CASE("Model: a failed build keeps its inputs, so a second solve reports the same error (#123)",
+          "[model][validation]") {
+    // A self-loop is the last check Problem::build makes, after the edge_costs
+    // and profits sizes, so moved-out inputs would change the second error.
+    cptp::Model model;
+    std::vector<cptp::Edge> bad_edges = {{0, 1}, {0, 2}, {1, 1}};
+    std::vector<double> costs = {5.0, 3.0, 4.0};
+    model.set_graph(3, bad_edges, costs);
+    model.set_depot(0);
+    std::vector<double> profits = {0.0, 10.0, 8.0};
+    model.set_profits(profits);
+    std::vector<double> demands = {0.0, 2.0, 3.0};
+    model.add_capacity_resource(demands, 5.0);
+
+    REQUIRE_THROWS_WITH(model.solve(kQuiet), "self-loop edge not allowed");
+    REQUIRE_THROWS_WITH(model.solve(kQuiet), "self-loop edge not allowed");
+
+    // Fixing the graph keeps the profits: the tour 0-1-2-0 earns 18 for 12.
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {1, 2}};
+    model.set_graph(3, edges, costs);
+    auto result = model.solve(kQuiet);
+    REQUIRE(result.has_solution());
+    REQUIRE_THAT(result.objective, WithinAbs(-6.0, 1e-6));
+}
+
+TEST_CASE("Model: a setter after a solve rebuilds with the same costs and profits (#123)",
+          "[model]") {
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {1, 2}};
+    std::vector<double> costs = {5.0, 3.0, 4.0};
+    model.set_graph(3, edges, costs);
+    model.set_depot(0);
+    std::vector<double> profits = {0.0, 10.0, 8.0};
+    model.set_profits(profits);
+    std::vector<double> demands = {0.0, 2.0, 3.0};
+    model.add_capacity_resource(demands, 5.0);
+
+    auto first = model.solve(kQuiet);
+    REQUIRE(first.has_solution());
+    REQUIRE(first.objective < 0.0);
+
+    model.set_depot(0);  // marks the model unbuilt
+    auto second = model.solve(kQuiet);
+    REQUIRE(second.has_solution());
+    REQUIRE_THAT(second.objective, WithinAbs(first.objective, 1e-6));
 }
 
 TEST_CASE("Model solves instance with negative edge costs", "[model]") {
@@ -86,7 +146,7 @@ TEST_CASE("Model solves instance with negative edge costs", "[model]") {
     std::vector<double> demands = {0.0, 1.0, 1.0};
     model.add_capacity_resource(demands, 10.0);
 
-    auto result = model.solve(quiet);
+    auto result = model.solve(kQuiet);
 
     REQUIRE(result.has_solution());
     // Negative costs + profits make objective very negative
@@ -107,7 +167,7 @@ TEST_CASE("Model tour allows single-customer cycle with depot-edge multiplicity"
     model.set_profits(profits);
     model.add_capacity_resource(demands, 10.0);
 
-    auto result = model.solve(quiet);
+    auto result = model.solve(kQuiet);
 
     REQUIRE(result.has_solution());
     REQUIRE_THAT(result.objective, WithinAbs(-1.0, 1e-6));
@@ -152,9 +212,9 @@ TEST_CASE("Heuristic local search: swap(1,1) improves saturated seed", "[heurist
 
     std::vector<int32_t> tour = {0, 1, 0};
     std::vector<bool> in_tour;
-    double remaining_cap = 0.0;
+    cptp::heuristic::detail::Residual remaining_cap;
     REQUIRE(cptp::heuristic::detail::init_seed_state(prob, tour, in_tour, remaining_cap));
-    REQUIRE_THAT(remaining_cap, WithinAbs(0.0, 1e-12));
+    REQUIRE_THAT(remaining_cap[0], WithinAbs(0.0, 1e-12));
 
     const double before = cptp::heuristic::detail::tour_objective(prob, tour);
     cptp::heuristic::detail::local_search(prob, tour, in_tour, remaining_cap, {}, 50);
@@ -164,7 +224,7 @@ TEST_CASE("Heuristic local search: swap(1,1) improves saturated seed", "[heurist
     REQUIRE(tour == std::vector<int32_t>{0, 2, 0});
     REQUIRE(in_tour[2]);
     REQUIRE_FALSE(in_tour[1]);
-    REQUIRE_THAT(remaining_cap, WithinAbs(0.0, 1e-12));
+    REQUIRE_THAT(remaining_cap[0], WithinAbs(0.0, 1e-12));
 }
 
 TEST_CASE("Heuristic pool local search: deterministic across worker counts (tour)",
@@ -195,6 +255,37 @@ TEST_CASE("Heuristic pool local search: deterministic across worker counts (path
     REQUIRE(single.col_values == parallel.col_values);
 }
 
+TEST_CASE("Heuristic pool local search starts nothing past its deadline (#143)", "[heuristic]") {
+    auto prob = make_heuristic_small_tour_problem();
+    auto pool = cptp::heuristic::build_construction_pool(prob, 16);
+    REQUIRE_FALSE(pool.candidates.empty());
+    const int starts = static_cast<int>(pool.candidates.size());
+    cptp::heuristic::WarmStartProgressOptions progress_opts;
+    progress_opts.report_every_starts = 1;
+    int32_t starts_done = -1;
+    auto progress_cb = [&](const cptp::heuristic::WarmStartProgressSnapshot& snap) {
+        if (snap.final) {
+            starts_done = snap.starts_done;
+        }
+    };
+
+    const auto past = std::chrono::steady_clock::now();
+    auto late = cptp::heuristic::run_local_search_from_pool(
+        prob, pool, starts, 200, 2, {}, &progress_opts, progress_cb, false, past);
+    REQUIRE(starts_done == 0);
+    REQUIRE(late.col_values.empty());
+    REQUIRE_FALSE(std::isfinite(late.objective));
+
+    // A deadline that does not pass changes nothing.
+    const auto later = std::chrono::steady_clock::now() + std::chrono::hours(1);
+    auto in_time = cptp::heuristic::run_local_search_from_pool(
+        prob, pool, starts, 200, 2, {}, &progress_opts, progress_cb, false, later);
+    REQUIRE(starts_done == starts);
+    auto unlimited = cptp::heuristic::run_local_search_from_pool(prob, pool, starts, 200, 2);
+    REQUIRE(in_time.objective == unlimited.objective);
+    REQUIRE(in_time.col_values == unlimited.col_values);
+}
+
 TEST_CASE("Heuristic conversion throws on invalid route", "[heuristic][validation]") {
     auto prob = make_heuristic_small_tour_problem();
     // Demands: 3 + 4 + 2 > capacity 7.
@@ -217,7 +308,7 @@ TEST_CASE("Heuristic warm-start progress snapshots are monotonic", "[heuristic][
     auto result = cptp::heuristic::run_local_search_from_pool(
         prob, pool, static_cast<int>(pool.candidates.size()), 200, 4, {}, &progress_opts,
         [&](const cptp::heuristic::WarmStartProgressSnapshot& snap) {
-            std::lock_guard<std::mutex> lock(snapshots_mu);
+            std::scoped_lock lock(snapshots_mu);
             snapshots.push_back(snap);
         });
     REQUIRE(std::isfinite(result.objective));
@@ -260,7 +351,7 @@ TEST_CASE("Heuristic warm-start reuses seeds to honor requested starts",
     auto result = cptp::heuristic::run_local_search_from_pool(
         prob, pool, requested_starts, 200, 4, {}, &progress_opts,
         [&](const cptp::heuristic::WarmStartProgressSnapshot& snap) {
-            std::lock_guard<std::mutex> lock(snapshots_mu);
+            std::scoped_lock lock(snapshots_mu);
             snapshots.push_back(snap);
         },
         true);
@@ -290,7 +381,7 @@ TEST_CASE("Model handles high-cost low-profit instance", "[model]") {
     std::vector<double> demands = {0.0, 1.0, 1.0};
     model.add_capacity_resource(demands, 10.0);
 
-    auto result = model.solve(quiet);
+    auto result = model.solve(kQuiet);
 
     REQUIRE(result.has_solution());
     // High cost, low profit: objective (cost - profit) should be positive
@@ -314,7 +405,7 @@ TEST_CASE("Model solves s-t path instance", "[model][path]") {
     std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
     model.add_capacity_resource(demands, 7.0);
 
-    auto result = model.solve(quiet);
+    auto result = model.solve(kQuiet);
 
     REQUIRE(result.has_solution());
     // Path should start at source and end at target
@@ -338,8 +429,8 @@ TEST_CASE("Model path: heu_ws=false still keeps optimal objective", "[model][pat
     model.set_profits(profits);
     model.add_capacity_resource(demands, 7.0);
 
-    auto opts = quiet;
-    opts.push_back({"heu_ws", "false"});
+    auto opts = kQuiet;
+    opts.emplace_back("heu_ws", "false");
     auto result = model.solve(opts);
 
     REQUIRE(result.has_solution());
@@ -369,8 +460,8 @@ TEST_CASE("Model path: heu_lpg=false warm-start (setSolution) stays optimal",
     model.set_profits(profits);
     model.add_capacity_resource(demands, 7.0);
 
-    auto opts = quiet;
-    opts.push_back({"heu_lpg", "false"});  // heu_ws defaults true -> setSolution
+    auto opts = kQuiet;
+    opts.emplace_back("heu_lpg", "false");  // heu_ws defaults true -> setSolution
     auto result = model.solve(opts);
 
     REQUIRE(result.has_solution());
@@ -392,8 +483,8 @@ TEST_CASE("Model path: async incumbent proof handoff does not stop without solut
     model.set_profits(profits);
     model.add_capacity_resource(demands, 7.0);
 
-    auto opts = quiet;
-    opts.push_back({"heu_ws", "false"});  // no initial setSolution
+    auto opts = kQuiet;
+    opts.emplace_back("heu_ws", "false");  // no initial setSolution
 
     auto result = model.solve(opts);
 
@@ -418,7 +509,7 @@ TEST_CASE("Model solves path with non-zero source", "[model][path]") {
     std::vector<double> demands = {3.0, 0.0, 4.0, 2.0};
     model.add_capacity_resource(demands, 7.0);
 
-    auto result = model.solve(quiet);
+    auto result = model.solve(kQuiet);
     REQUIRE(result.has_solution());
     if (!result.tour.empty()) {
         REQUIRE(result.tour.front() == 1);
@@ -439,7 +530,7 @@ TEST_CASE("Model: source==target gives same result as set_depot", "[model][path]
     model_depot.set_depot(0);
     model_depot.set_profits(profits);
     model_depot.add_capacity_resource(demands, 5.0);
-    auto result_depot = model_depot.solve(quiet);
+    auto result_depot = model_depot.solve(kQuiet);
 
     cptp::Model model_st;
     model_st.set_graph(3, edges, costs);
@@ -447,7 +538,7 @@ TEST_CASE("Model: source==target gives same result as set_depot", "[model][path]
     model_st.set_target(0);
     model_st.set_profits(profits);
     model_st.add_capacity_resource(demands, 5.0);
-    auto result_st = model_st.solve(quiet);
+    auto result_st = model_st.solve(kQuiet);
 
     REQUIRE(result_depot.has_solution());
     REQUIRE(result_st.has_solution());
@@ -469,8 +560,8 @@ TEST_CASE("Model: submip_separation=false produces valid result", "[model]") {
     std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
     model.add_capacity_resource(demands, 10.0);
 
-    auto opts = quiet;
-    opts.push_back({"heu_highs_submip_sec", "false"});
+    auto opts = kQuiet;
+    opts.emplace_back("heu_highs_submip_sec", "false");
     auto result = model.solve(opts);
 
     REQUIRE(result.has_solution());
@@ -492,8 +583,8 @@ TEST_CASE("Model: submip_separation=true produces valid result", "[model]") {
     std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
     model.add_capacity_resource(demands, 10.0);
 
-    auto opts = quiet;
-    opts.push_back({"heu_highs_submip_sec", "true"});
+    auto opts = kQuiet;
+    opts.emplace_back("heu_highs_submip_sec", "true");
     auto result = model.solve(opts);
 
     REQUIRE(result.has_solution());
@@ -515,27 +606,24 @@ TEST_CASE("Model: extended tuning options parse and preserve correctness", "[mod
     std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
     model.add_capacity_resource(demands, 7.0);
 
-    auto opts = quiet;
-    opts.push_back({"heu_lpg_deterministic_restarts", "8"});
-    opts.push_back({"heu_lpg_node_interval", "50"});
-    opts.push_back({"enable_sec", "true"});
-    opts.push_back({"enable_rci", "true"});
-    opts.push_back({"enable_multistar", "true"});
-    opts.push_back({"enable_comb", "true"});
-    opts.push_back({"enable_rglm", "true"});
-    opts.push_back({"edge_elimination", "true"});
-    opts.push_back({"edge_elimination_nodes", "true"});
-    opts.push_back({"max_cuts_sec", "2"});
-    opts.push_back({"max_cuts_rci", "2"});
-    opts.push_back({"branch_hyper", "pairs"});
-    opts.push_back({"branch_hyper_sb_max_depth", "1"});
-    opts.push_back({"branch_hyper_sb_iter_limit", "20"});
-    opts.push_back({"branch_hyper_sb_min_reliable", "2"});
-    opts.push_back({"branch_hyper_sb_max_candidates", "2"});
+    auto opts = kQuiet;
+    opts.emplace_back("heu_lpg_deterministic_restarts", "8");
+    opts.emplace_back("heu_lpg_node_interval", "50");
+    opts.emplace_back("enable_sec", "true");
+    opts.emplace_back("enable_rci", "true");
+    opts.emplace_back("enable_multistar", "true");
+    opts.emplace_back("enable_comb", "true");
+    opts.emplace_back("enable_rglm", "true");
+    opts.emplace_back("edge_elimination", "true");
+    opts.emplace_back("edge_elimination_nodes", "true");
+    opts.emplace_back("max_cuts_sec", "2");
+    opts.emplace_back("max_cuts_rci", "2");
+    opts.emplace_back("branch_hyper", "pairs");
 
     auto result = model.solve(opts);
     REQUIRE(result.has_solution());
     REQUIRE(result.objective <= -10.0);
+    REQUIRE(result.hyperplane_columns > 0);
 }
 
 TEST_CASE("Model: deterministic work-unit settings produce stable repeated solves",
@@ -552,9 +640,9 @@ TEST_CASE("Model: deterministic work-unit settings produce stable repeated solve
     model.set_profits(profits);
     model.add_capacity_resource(demands, 7.0);
 
-    auto opts = quiet;
-    opts.push_back({"threads", "1"});
-    opts.push_back({"heu_lpg_deterministic_restarts", "8"});
+    auto opts = kQuiet;
+    opts.emplace_back("threads", "1");
+    opts.emplace_back("heu_lpg_deterministic_restarts", "8");
 
     auto r1 = model.solve(opts);
     auto r2 = model.solve(opts);
@@ -581,13 +669,13 @@ TEST_CASE("Model: disabling cut families still yields valid tiny solution",
     model.set_profits(profits);
     model.add_capacity_resource(demands, 7.0);
 
-    auto opts = quiet;
-    opts.push_back({"enable_sec", "false"});
-    opts.push_back({"enable_rci", "false"});
-    opts.push_back({"enable_multistar", "false"});
-    opts.push_back({"enable_comb", "false"});
-    opts.push_back({"enable_rglm", "false"});
-    opts.push_back({"enable_spi", "false"});
+    auto opts = kQuiet;
+    opts.emplace_back("enable_sec", "false");
+    opts.emplace_back("enable_rci", "false");
+    opts.emplace_back("enable_multistar", "false");
+    opts.emplace_back("enable_comb", "false");
+    opts.emplace_back("enable_rglm", "false");
+    opts.emplace_back("enable_spi", "false");
 
     auto result = model.solve(opts);
     REQUIRE(result.has_solution());
@@ -620,16 +708,16 @@ TEST_CASE("Model: connectivity still enforced when SEC cut generation is disable
         m->add_capacity_resource(demands, 10.0);
     }
 
-    auto opts_on = quiet;
+    auto opts_on = kQuiet;
     auto r_on = model_sec_on.solve(opts_on);
 
-    auto opts_off = quiet;
-    opts_off.push_back({"enable_sec", "false"});
-    opts_off.push_back({"enable_rci", "false"});
-    opts_off.push_back({"enable_multistar", "false"});
-    opts_off.push_back({"enable_comb", "false"});
-    opts_off.push_back({"enable_rglm", "false"});
-    opts_off.push_back({"enable_spi", "false"});
+    auto opts_off = kQuiet;
+    opts_off.emplace_back("enable_sec", "false");
+    opts_off.emplace_back("enable_rci", "false");
+    opts_off.emplace_back("enable_multistar", "false");
+    opts_off.emplace_back("enable_comb", "false");
+    opts_off.emplace_back("enable_rglm", "false");
+    opts_off.emplace_back("enable_spi", "false");
     auto r_off = model_sec_off.solve(opts_off);
 
     REQUIRE(r_on.is_optimal());
@@ -638,6 +726,104 @@ TEST_CASE("Model: connectivity still enforced when SEC cut generation is disable
     // very negative objective (about -175). Connected solutions are >= 0.
     REQUIRE(r_on.objective >= 0.0);
     REQUIRE(r_off.objective >= 0.0);
+}
+
+TEST_CASE("Bool options take true/false, 1/0 or on/off in any case and reject the rest",
+          "[model][options]") {
+    for (const char* v : {"true", "1", "on", "ON", "True"}) {
+        INFO(v);
+        REQUIRE(cptp::parse_bool_option("enable_rglm", v));
+    }
+    for (const char* v : {"false", "0", "off", "Off", "FALSE"}) {
+        INFO(v);
+        REQUIRE_FALSE(cptp::parse_bool_option("enable_rglm", v));
+    }
+    for (const char* v : {"yes", "no", "ture", "", "2"}) {
+        INFO(v);
+        REQUIRE_THROWS_AS(cptp::parse_bool_option("enable_rglm", v), std::invalid_argument);
+    }
+
+    // Model::solve goes through the same parser: "Off" is accepted, "yes" is
+    // an error rather than a silent false.
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {1, 2}};
+    std::vector<double> costs = {5.0, 3.0, 4.0};
+    std::vector<double> profits = {0.0, 10.0, 8.0};
+    std::vector<double> demands = {0.0, 2.0, 3.0};
+    model.set_graph(3, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 5.0);
+    auto opts_ok = kQuiet;
+    opts_ok.emplace_back("enable_rglm", "Off");
+    REQUIRE(model.solve(opts_ok).is_optimal());
+    auto opts_bad = kQuiet;
+    opts_bad.emplace_back("capacity_cut_surrogate", "yes");
+    REQUIRE_THROWS_AS(model.solve(opts_bad), std::invalid_argument);
+    // output_flag is also read before the main option loop, to set up the
+    // logger; that read must use the same parser.
+    auto opts_bad_flag = kQuiet;
+    opts_bad_flag.emplace_back("output_flag", "yes");
+    REQUIRE_THROWS_AS(model.solve(opts_bad_flag), std::invalid_argument);
+}
+
+TEST_CASE("Model: rc_fixing accepts its five strategies and rejects anything else",
+          "[model][options][rc_fixing]") {
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {1, 2}};
+    std::vector<double> costs = {5.0, 3.0, 4.0};
+    std::vector<double> profits = {0.0, 10.0, 8.0};
+    std::vector<double> demands = {0.0, 2.0, 3.0};
+    model.set_graph(3, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 5.0);
+    for (const char* v : {"off", "root_only", "on_ub_improvement", "periodic", "adaptive"}) {
+        INFO(v);
+        auto opts = kQuiet;
+        opts.emplace_back("rc_fixing", v);
+        REQUIRE(model.solve(opts).is_optimal());
+    }
+    // A typo used to fall through to off, silently disabling RC fixing.
+    for (const char* v : {"adaptve", "Off", "", "on"}) {
+        INFO(v);
+        auto opts = kQuiet;
+        opts.emplace_back("rc_fixing", v);
+        REQUIRE_THROWS_AS(model.solve(opts), std::invalid_argument);
+    }
+}
+
+TEST_CASE("Model: rc_fixing_interval takes a positive integer and rejects the rest (#122)",
+          "[model][options][rc_fixing]") {
+    REQUIRE(cptp::parse_positive_int_option("rc_fixing_interval", "1") == 1);
+    REQUIRE(cptp::parse_positive_int_option("rc_fixing_interval", "250") == 250);
+    for (const char* v : {"0", "-5", "10x", "", " 10", "1.5", "99999999999"}) {
+        INFO(v);
+        REQUIRE_THROWS_AS(cptp::parse_positive_int_option("rc_fixing_interval", v),
+                          std::invalid_argument);
+    }
+
+    // 0 used to reach propagator_calls % periodic_interval in the propagator.
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {1, 2}};
+    std::vector<double> costs = {5.0, 3.0, 4.0};
+    std::vector<double> profits = {0.0, 10.0, 8.0};
+    std::vector<double> demands = {0.0, 2.0, 3.0};
+    model.set_graph(3, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 5.0);
+    auto opts_ok = kQuiet;
+    opts_ok.emplace_back("rc_fixing", "periodic");
+    opts_ok.emplace_back("rc_fixing_interval", "3");
+    REQUIRE(model.solve(opts_ok).is_optimal());
+    for (const char* v : {"0", "-1"}) {
+        INFO(v);
+        auto opts = kQuiet;
+        opts.emplace_back("rc_fixing", "periodic");
+        opts.emplace_back("rc_fixing_interval", v);
+        REQUIRE_THROWS_AS(model.solve(opts), std::invalid_argument);
+    }
 }
 
 TEST_CASE(
@@ -660,18 +846,67 @@ TEST_CASE(
     model.set_profits(profits);
     model.add_capacity_resource(demands, 10.0);
 
-    auto opts = quiet;
-    opts.push_back({"enable_sec", "false"});
-    opts.push_back({"enable_rci", "false"});
-    opts.push_back({"enable_multistar", "false"});
-    opts.push_back({"enable_comb", "false"});
-    opts.push_back({"enable_rglm", "false"});
-    opts.push_back({"enable_spi", "false"});
-    opts.push_back({"heu_highs_submip_sec", "false"});
+    auto opts = kQuiet;
+    opts.emplace_back("enable_sec", "false");
+    opts.emplace_back("enable_rci", "false");
+    opts.emplace_back("enable_multistar", "false");
+    opts.emplace_back("enable_comb", "false");
+    opts.emplace_back("enable_rglm", "false");
+    opts.emplace_back("enable_spi", "false");
+    opts.emplace_back("heu_highs_submip_sec", "false");
     auto result = model.solve(opts);
 
     REQUIRE(result.is_optimal());
     REQUIRE(result.objective >= 0.0);
+}
+
+TEST_CASE("Model: SPI separates with all-pairs bounds on (#156)", "[model][options][cuts][spi]") {
+    // Two cheap triangles, A = {1, 3, 5} 10 from the depot and B = {2, 4, 6}
+    // 200 from it, with every A-B edge costing 1000. No tour pays to visit B,
+    // so a tour visiting both 1 and 2 costs far more than the best one (which
+    // the all-pairs bounds see, even routing through the depot twice) and SPI
+    // cuts y1 + y2 <= 1. The root LP has no SECs yet and takes B as a free
+    // subtour beside the tour through A (y1 = y2 = 1). Capacity fits every
+    // customer at once, so HiGHS's clique and cover cuts see no conflict
+    // between 1 and 2, but it stops the (non-elementary) labeling from
+    // collecting A's profits over and over. Edge and node elimination would
+    // fix B's nodes to 0 before the LP: they are off.
+    constexpr int32_t kNodes = 7;
+    auto in_a = [](int32_t v) { return v % 2 == 1; };
+    std::vector<cptp::Edge> edges;
+    std::vector<double> costs;
+    for (int32_t i = 0; i < kNodes; ++i) {
+        for (int32_t j = i + 1; j < kNodes; ++j) {
+            edges.push_back({i, j});
+            if (i == 0) {
+                costs.push_back(in_a(j) ? 10.0 : 200.0);
+            } else {
+                costs.push_back(in_a(i) == in_a(j) ? 1.0 : 1000.0);
+            }
+        }
+    }
+    std::vector<double> profits = {0.0, 100.0, 100.0, 10.0, 10.0, 10.0, 10.0};
+    std::vector<double> demands = {0.0, 1.0, 1.0, 0.1, 0.1, 0.1, 0.1};
+
+    cptp::Model model;
+    model.set_graph(kNodes, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 2.5);
+
+    auto opts = kQuiet;
+    opts.emplace_back("threads", "1");
+    opts.emplace_back("all_pairs_bounds", "true");
+    opts.emplace_back("enable_spi", "true");
+    opts.emplace_back("edge_elimination", "false");
+    opts.emplace_back("edge_elimination_nodes", "false");
+    auto result = model.solve(opts);
+
+    REQUIRE(result.is_optimal());
+    // Best tour: 0-1-3-5-0, 10 + 1 + 1 + 10 - (100 + 10 + 10).
+    REQUIRE_THAT(result.objective, WithinAbs(-98.0, 1e-6));
+    REQUIRE(result.separator_stats.contains("SPI"));
+    CHECK(result.separator_stats.at("SPI").cuts_added > 0);
 }
 
 TEST_CASE("Model: edge elimination toggles preserve tiny optimum", "[model][options][presolve]") {
@@ -690,17 +925,17 @@ TEST_CASE("Model: edge elimination toggles preserve tiny optimum", "[model][opti
         m->add_capacity_resource(demands, 7.0);
     }
 
-    auto opts_on = quiet;
-    opts_on.push_back({"cutoff", "-11.0"});
-    opts_on.push_back({"heu_ws", "false"});
-    opts_on.push_back({"edge_elimination", "true"});
-    opts_on.push_back({"edge_elimination_nodes", "true"});
+    auto opts_on = kQuiet;
+    opts_on.emplace_back("cutoff", "-11.0");
+    opts_on.emplace_back("heu_ws", "false");
+    opts_on.emplace_back("edge_elimination", "true");
+    opts_on.emplace_back("edge_elimination_nodes", "true");
 
-    auto opts_off = quiet;
-    opts_off.push_back({"cutoff", "-11.0"});
-    opts_off.push_back({"heu_ws", "false"});
-    opts_off.push_back({"edge_elimination", "false"});
-    opts_off.push_back({"edge_elimination_nodes", "false"});
+    auto opts_off = kQuiet;
+    opts_off.emplace_back("cutoff", "-11.0");
+    opts_off.emplace_back("heu_ws", "false");
+    opts_off.emplace_back("edge_elimination", "false");
+    opts_off.emplace_back("edge_elimination_nodes", "false");
 
     auto r_on = model_on.solve(opts_on);
     auto r_off = model_off.solve(opts_off);
@@ -727,11 +962,11 @@ TEST_CASE("Model: presolve option is captured and forced off", "[model][options]
         m->add_capacity_resource(demands, 7.0);
     }
 
-    auto opts_forced = quiet;
-    opts_forced.push_back({"presolve", "true"});  // should be intercepted and ignored
+    auto opts_forced = kQuiet;
+    opts_forced.emplace_back("presolve", "true");  // should be intercepted and ignored
 
-    auto opts_off = quiet;
-    opts_off.push_back({"presolve", "off"});
+    auto opts_off = kQuiet;
+    opts_off.emplace_back("presolve", "off");
 
     auto r_forced = model_a.solve(opts_forced);
     auto r_off = model_b.solve(opts_off);
@@ -741,6 +976,358 @@ TEST_CASE("Model: presolve option is captured and forced off", "[model][options]
     REQUIRE_THAT(r_forced.objective, WithinAbs(-11.0, 1e-6));
     REQUIRE_THAT(r_off.objective, WithinAbs(-11.0, 1e-6));
     REQUIRE_THAT(r_forced.objective, WithinAbs(r_off.objective, 1e-9));
+}
+
+// HiGHS's parallel tree search is on by default (#154): Model::solve keeps
+// HiGHS's own default and honours the user's parallel option. HiGHS logs its
+// worker count, which is 1 exactly when parallel is off, at the start of the
+// MIP solve, so this checks the setting HiGHS runs with, whether or not a
+// parallel search would add workers on this instance. The thread count must
+// be above 1 for the check to mean anything.
+TEST_CASE("Model: parallel tree search is on unless turned off", "[model][options][parallel]") {
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+    std::vector<double> costs = {10.0, 8.0, 12.0, 6.0, 7.0, 5.0};
+    std::vector<double> profits = {0.0, 20.0, 15.0, 10.0};
+    std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
+    model.set_graph(4, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 7.0);
+
+    // The Model's logger writes to std::cout, HiGHS's log included.
+    std::ostringstream log;
+    struct CoutRedirect {
+        std::streambuf* old;
+        ~CoutRedirect() { std::cout.rdbuf(old); }
+    } redirect{std::cout.rdbuf(log.rdbuf())};
+
+    const std::string request = GENERATE("default", "on", "off");
+    INFO("parallel: " << request);
+    const bool parallel = request != "off";
+    cptp::SolverOptions opts = {{"time_limit", "30"}, {"output_flag", "true"}, {"threads", "4"}};
+    if (request != "default") {
+        opts.emplace_back("parallel", request);
+    }
+    auto r = model.solve(opts);
+    const std::string text = log.str();
+    INFO(text);
+
+    REQUIRE(r.is_optimal());
+    REQUIRE_THAT(r.objective, WithinAbs(-11.0, 1e-6));
+    REQUIRE_FALSE(text.contains("HiGHS rejected option parallel"));
+    // Exactly one such line, the main MIP's: a sub-MIP always reports 1 worker.
+    const std::regex workers(R"(using up to (\d+) workers across (\d+) threads)");
+    const std::vector<std::smatch> lines(std::sregex_iterator(text.begin(), text.end(), workers),
+                                         std::sregex_iterator());
+    REQUIRE(lines.size() == 1);
+    if (parallel) {
+        REQUIRE(std::stoi(lines[0][1].str()) > 1);
+    } else {
+        REQUIRE(lines[0][1].str() == "1");
+    }
+    REQUIRE(lines[0][2].str() == "4");
+}
+
+// HiGHS sizes its per-thread task scheduler at the first run on a thread and
+// rejects a later run asking for another thread count; Model::solve drops the
+// scheduler before each run, so solves with different counts all run (#141).
+TEST_CASE("Model: solves with different thread counts in one process", "[model][options]") {
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+    std::vector<double> costs = {10.0, 8.0, 12.0, 6.0, 7.0, 5.0};
+    std::vector<double> profits = {0.0, 20.0, 15.0, 10.0};
+    std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
+    model.set_graph(4, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 7.0);
+
+    for (const char* threads : {"1", "2", "1"}) {
+        INFO("threads = " << threads);
+        const cptp::SolverOptions opts = {
+            {"time_limit", "30"}, {"output_flag", "false"}, {"threads", threads}};
+        auto r = model.solve(opts);
+        REQUIRE(r.status == cptp::SolveResult::Status::Optimal);
+        REQUIRE_THAT(r.objective, WithinAbs(-11.0, 1e-6));
+    }
+}
+
+// A HiGHS run that fails reports Error, not the time limit HiGHS's leftover
+// kNotset model status would read as (#141). Highs::run writes the model file
+// before solving and returns kError when it cannot.
+TEST_CASE("Model: a failed HiGHS run reports Error", "[model][options]") {
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+    std::vector<double> costs = {10.0, 8.0, 12.0, 6.0, 7.0, 5.0};
+    std::vector<double> profits = {0.0, 20.0, 15.0, 10.0};
+    std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
+    model.set_graph(4, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 7.0);
+
+    const cptp::SolverOptions opts = {{"time_limit", "30"},
+                                      {"output_flag", "false"},
+                                      {"write_model_file", "/nonexistent-dir-cptp-141/model.mps"}};
+    auto r = model.solve(opts);
+    REQUIRE(r.status == cptp::SolveResult::Status::Error);
+    REQUIRE_FALSE(r.has_solution());
+    REQUIRE(r.tour.empty());
+}
+
+// A limit before any incumbent keeps the limit status but has no solution
+// (#194). mip_max_nodes 0 stops HiGHS before its root LP, deterministically,
+// with kSolutionLimit; without the warm start nothing has found a tour yet,
+// and HiGHS leaves its solution invalid, which extract_result must not read.
+TEST_CASE("Model: a limit before any incumbent has no solution", "[model][options]") {
+    cptp::Model model;
+    std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+    std::vector<double> costs = {10.0, 8.0, 12.0, 6.0, 7.0, 5.0};
+    std::vector<double> profits = {0.0, 20.0, 15.0, 10.0};
+    std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
+    model.set_graph(4, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 7.0);
+
+    const auto opts = [](const char* heu_ws, const char* heu_lpg) {
+        return cptp::SolverOptions{{"time_limit", "30"}, {"output_flag", "false"},
+                                   {"threads", "1"},     {"mip_max_nodes", "0"},
+                                   {"heu_ws", heu_ws},   {"heu_lpg", heu_lpg}};
+    };
+    // A solve with the log on, and whether extract_result said it reported
+    // the warm start for want of a HiGHS incumbent. The Model's logger
+    // writes to std::cout.
+    struct LoggedSolve {
+        cptp::SolveResult result;
+        bool reported_warm_start;
+    };
+    const auto solve_logged = [&](cptp::SolverOptions options) {
+        for (auto& [key, value] : options) {
+            if (key == "output_flag") {
+                value = "true";
+            }
+        }
+        std::ostringstream log;
+        struct CoutRedirect {
+            std::streambuf* old;
+            ~CoutRedirect() { std::cout.rdbuf(old); }
+        } redirect{std::cout.rdbuf(log.rdbuf())};
+        auto result = model.solve(options);
+        return LoggedSolve{std::move(result),
+                           log.str().contains("without an incumbent: reporting the warm start")};
+    };
+
+    SECTION("no warm start: no incumbent") {
+        auto r = model.solve(opts("false", "true"));
+        // The setup: HiGHS stopped at the node limit before any node or
+        // incumbent (a HiGHS bump that changes this fails here, not below).
+        REQUIRE(r.nodes == 0);
+        REQUIRE(std::isinf(r.objective));
+        REQUIRE(r.status == cptp::SolveResult::Status::TimeLimit);
+        REQUIRE_FALSE(r.has_solution());
+        REQUIRE(r.tour.empty());
+        REQUIRE(r.tour_arcs.empty());
+    }
+
+    // The objective of a result's tour: its edges' costs less its nodes'
+    // profits (the depot's is 0).
+    const auto tour_objective = [&](const cptp::SolveResult& r) {
+        double objective = 0.0;
+        for (int32_t e : r.tour_arcs) {
+            objective += costs[static_cast<size_t>(e)];
+        }
+        for (size_t i = 0; i + 1 < r.tour.size(); ++i) {
+            objective -= profits[static_cast<size_t>(r.tour[i])];
+        }
+        return objective;
+    };
+
+    SECTION("a warm start through setSolution is the incumbent") {
+        // With heu_lpg off the warm start goes to HiGHS's setSolution, which
+        // HiGHS takes as its incumbent before the node limit stops it.
+        auto [r, reported_warm_start] = solve_logged(opts("true", "false"));
+        REQUIRE_FALSE(reported_warm_start);  // HiGHS's own incumbent
+        REQUIRE(r.status == cptp::SolveResult::Status::TimeLimit);
+        REQUIRE(r.has_solution());
+        REQUIRE(r.tour.front() == 0);
+        REQUIRE(r.tour.back() == 0);
+        REQUIRE(std::isfinite(r.objective));
+        REQUIRE_THAT(r.objective, WithinAbs(tour_objective(r), 1e-6));
+    }
+
+    SECTION("a warm start HiGHS never took is still reported (#195)") {
+        // With heu_lpg on the warm start goes to HiGHS through the
+        // user-solution callback, which the node limit stops HiGHS before
+        // calling: HiGHS has no incumbent, and the warm start is reported.
+        auto [r, reported_warm_start] = solve_logged(opts("true", "true"));
+        REQUIRE(r.nodes == 0);
+        REQUIRE(reported_warm_start);
+        REQUIRE(r.status == cptp::SolveResult::Status::TimeLimit);
+        REQUIRE(r.has_solution());
+        REQUIRE(r.tour.front() == 0);
+        REQUIRE(r.tour.back() == 0);
+        REQUIRE(r.tour_arcs.size() + 1 == r.tour.size());
+        REQUIRE(std::isfinite(r.objective));
+        REQUIRE_THAT(r.objective, WithinAbs(tour_objective(r), 1e-6));
+        // The same warm start as setSolution's above, at the same objective.
+        auto through_set_solution = model.solve(opts("true", "false"));
+        REQUIRE_THAT(r.objective, WithinAbs(through_set_solution.objective, 1e-6));
+        REQUIRE(r.tour == through_set_solution.tour);
+    }
+
+    SECTION("a warm start above the cutoff is reported by neither route (#196)") {
+        // The optimum is -11 ("solves with different thread counts in one
+        // process" solves this instance), so a cutoff of -12 is below every
+        // tour. Only a tour at or below the cutoff is accepted, so the warm
+        // start goes neither to setSolution (which HiGHS would take) nor to
+        // the callback, and neither route has a tour at the limit.
+        // Elimination against -12 would empty the model, which HiGHS then
+        // finds infeasible before the node limit.
+        const char* heu_lpg = GENERATE("false", "true");
+        INFO("heu_lpg " << heu_lpg);
+        auto options = opts("true", heu_lpg);
+        options.emplace_back("cutoff", "-12");
+        options.emplace_back("edge_elimination", "false");
+        auto [r, reported_warm_start] = solve_logged(options);
+        REQUIRE(r.nodes == 0);
+        REQUIRE_FALSE(reported_warm_start);
+        REQUIRE(r.status == cptp::SolveResult::Status::TimeLimit);
+        REQUIRE_FALSE(r.has_solution());
+        REQUIRE(r.tour.empty());
+        REQUIRE(std::isinf(r.objective));
+    }
+
+    SECTION("a warm start at the cutoff is reported by either route") {
+        // A cutoff at the optimum (prove-only) accepts the optimal warm start.
+        const char* heu_lpg = GENERATE("false", "true");
+        INFO("heu_lpg " << heu_lpg);
+        auto options = opts("true", heu_lpg);
+        options.emplace_back("cutoff", "-11");
+        options.emplace_back("edge_elimination", "false");
+        auto r = model.solve(options);
+        REQUIRE(r.nodes == 0);
+        REQUIRE(r.status == cptp::SolveResult::Status::TimeLimit);
+        REQUIRE(r.has_solution());
+        REQUIRE_THAT(r.objective, WithinAbs(-11.0, 1e-6));
+        REQUIRE_THAT(r.objective, WithinAbs(tour_objective(r), 1e-6));
+    }
+}
+
+// Only a tour at or below the cutoff is accepted (#196). A cutoff below every
+// tour gave Infeasible through the callback route (heu_lpg on) but the warm
+// start as Optimal through setSolution (heu_lpg off); now every route says
+// Infeasible, also just below the optimum, and a cutoff at the optimum
+// (prove-only) still proves it.
+TEST_CASE("Model: a cutoff below every tour is Infeasible on every route", "[model][options]") {
+    cptp::Model model;
+    const std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+    const std::vector<double> costs = {10.0, 8.0, 12.0, 6.0, 7.0, 5.0};
+    const std::vector<double> profits = {0.0, 20.0, 15.0, 10.0};
+    const std::vector<double> demands = {0.0, 3.0, 4.0, 2.0};
+    model.set_graph(4, edges, costs);
+    model.set_depot(0);
+    model.set_profits(profits);
+    model.add_capacity_resource(demands, 7.0);
+
+    // The issue's rows, and one with no warm start, where only the heuristic
+    // callback could find a tour above the cutoff.
+    const auto [elimination, heu_lpg, heu_ws] =
+        GENERATE(table<const char*, const char*, const char*>({{"true", "true", "true"},
+                                                               {"false", "true", "true"},
+                                                               {"false", "false", "true"},
+                                                               {"false", "true", "false"}}));
+    INFO("edge_elimination " << elimination << ", heu_lpg " << heu_lpg << ", heu_ws " << heu_ws);
+    const auto solve = [&](const char* cutoff) {
+        return model.solve({{"time_limit", "30"},
+                            {"output_flag", "false"},
+                            {"threads", "1"},
+                            {"cutoff", cutoff},
+                            {"edge_elimination", elimination},
+                            {"heu_lpg", heu_lpg},
+                            {"heu_ws", heu_ws}});
+    };
+
+    const auto below = solve("-1000");
+    REQUIRE(below.status == cptp::SolveResult::Status::Infeasible);
+    REQUIRE_FALSE(below.has_solution());
+    REQUIRE(below.tour.empty());
+
+    // Just below the optimum. With elimination off, HiGHS stores the optimal
+    // tour (-11) as its incumbent and ends Optimal; that tour is dropped, and
+    // since the gap it prunes with (an integral objective, so at most 1 below
+    // -11) loses no tour at or below -12, its Optimal proves Infeasible.
+    const auto just_below = solve("-12");
+    REQUIRE(just_below.status == cptp::SolveResult::Status::Infeasible);
+    REQUIRE_FALSE(just_below.has_solution());
+    REQUIRE(just_below.tour.empty());
+
+    // With heu_ws off and heu_lpg on, the heuristic callback must be able to
+    // inject a tour at the cutoff, and its interrupt must wait for a real
+    // incumbent: HiGHS caps mip_primal_bound at the cutoff without one. On
+    // tiny4 HiGHS finds the tour at the root, so this row does not force a
+    // fractional root closing at the cutoff; it guards the route.
+    const auto at = solve("-11");
+    REQUIRE(at.is_optimal());
+    REQUIRE_THAT(at.objective, WithinAbs(-11.0, 1e-6));
+    REQUIRE(at.tour == std::vector<int32_t>{0, 1, 2, 0});
+
+    // NaN would accept no tour at all.
+    REQUIRE_THROWS_AS(solve("nan"), std::invalid_argument);
+}
+
+// A warm start HiGHS would not take, one outside its column bounds, is not
+// reported when HiGHS stops without an incumbent (#195): edge elimination
+// against a cutoff below it can fix one of its edges to 0. Here the bound is
+// changed by hand, and with no callbacks HiGHS never sees the warm start.
+TEST_CASE("HiGHSBridge: a warm start outside HiGHS's column bounds is not reported",
+          "[model][options]") {
+    const std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+    cptp::Problem prob;
+    prob.build(4, edges, {10.0, 8.0, 12.0, 6.0, 7.0, 5.0}, {0.0, 20.0, 15.0, 10.0},
+               std::vector<double>{0.0, 3.0, 4.0, 2.0}, 7.0, 0, 0);
+    const bool fix_an_edge = GENERATE(false, true);
+    INFO("edge (1,2) fixed to 0: " << fix_an_edge);
+
+    Highs highs;
+    highs.setOptionValue("output_flag", false);
+    highs.setOptionValue("presolve", "off");
+    highs.setOptionValue("threads", 1);
+    highs.setOptionValue("mip_max_nodes", 0);
+    cptp::Logger logger;
+    logger.set_enabled(false);
+    cptp::HiGHSBridge bridge(prob, highs, logger);
+    bridge.build_formulation();
+
+    // Tour 0-1-2-0 over edges 0 (0,1), 1 (0,2) and 3 (1,2), at 10 + 8 + 6
+    // less profits 20 + 15.
+    const auto m = static_cast<int32_t>(edges.size());
+    std::vector<double> start(static_cast<size_t>(m + 4), 0.0);
+    for (const int32_t e : {0, 1, 3}) {
+        start[static_cast<size_t>(e)] = 1.0;
+    }
+    for (const int32_t i : {0, 1, 2}) {
+        start[static_cast<size_t>(m) + static_cast<size_t>(i)] = 1.0;
+    }
+    bridge.complete_solution(start);
+    bridge.set_warm_start_solution(start);
+    if (fix_an_edge) {
+        highs.changeColBounds(3, 0.0, 0.0);
+    }
+
+    REQUIRE(highs.run() == HighsStatus::kWarning);  // the node limit
+    const auto r = bridge.extract_result();
+    REQUIRE(r.nodes == 0);
+    REQUIRE(r.status == cptp::SolveResult::Status::TimeLimit);
+    if (fix_an_edge) {
+        REQUIRE_FALSE(r.has_solution());
+        REQUIRE(r.tour.empty());
+    } else {
+        REQUIRE(r.has_solution());
+        REQUIRE_THAT(r.objective, WithinAbs(-11.0, 1e-6));
+        REQUIRE(r.tour.size() == 4);
+    }
 }
 
 TEST_CASE("Model: hyperplane branching modes produce valid results", "[model][branching]") {
@@ -757,20 +1344,11 @@ TEST_CASE("Model: hyperplane branching modes produce valid results", "[model][br
         model.set_depot(0);
         model.set_profits(profits);
         model.add_capacity_resource(demands, 10.0);
-        auto ref_opts = quiet;
-        ref_opts.push_back({"threads", "1"});
-        ref_opts.push_back({"random_seed", "0"});
+        auto ref_opts = kQuiet;
+        ref_opts.emplace_back("threads", "1");
+        ref_opts.emplace_back("random_seed", "0");
         auto result = model.solve(ref_opts);
-        if (result.status == cptp::SolveResult::Status::Error) {
-            WARN("Reference run returned Error; skipping hyperplane mode assertions");
-            return;
-        }
-        if (!result.has_solution()) {
-            WARN(
-                "Reference run produced no incumbent; skipping per-mode objective "
-                "checks");
-            return;
-        }
+        REQUIRE(result.is_optimal());
         ref_obj = result.objective;
     }
 
@@ -782,18 +1360,14 @@ TEST_CASE("Model: hyperplane branching modes produce valid results", "[model][br
             model.set_depot(0);
             model.set_profits(profits);
             model.add_capacity_resource(demands, 10.0);
-            auto opts = quiet;
-            opts.push_back({"threads", "1"});
-            opts.push_back({"random_seed", "0"});
-            opts.push_back({"branch_hyper", mode});
+            auto opts = kQuiet;
+            opts.emplace_back("threads", "1");
+            opts.emplace_back("random_seed", "0");
+            opts.emplace_back("branch_hyper", mode);
             auto result = model.solve(opts);
-            if (result.status == cptp::SolveResult::Status::Error) {
-                WARN("mode=" << mode << " returned Error; skipping objective check");
-                continue;
-            }
-            if (result.has_solution()) {
-                REQUIRE_THAT(result.objective, WithinAbs(ref_obj, 1.0));
-            }
+            REQUIRE(result.hyperplane_columns > 0);
+            REQUIRE(result.is_optimal());
+            REQUIRE_THAT(result.objective, WithinAbs(ref_obj, 1e-6));
         }
     }
 }
@@ -813,15 +1387,15 @@ TEST_CASE("Model: deterministic parallel settings preserve objective", "[model][
 
     cptp::Model base_model;
     setup_path_model(base_model);
-    auto base_opts = quiet;
+    auto base_opts = kQuiet;
     auto base = base_model.solve(base_opts);
     REQUIRE(base.has_solution());
 
     cptp::Model staged_model;
     setup_path_model(staged_model);
-    auto staged_opts = quiet;
-    staged_opts.push_back({"heu_lpg_deterministic_restarts", "8"});
-    staged_opts.push_back({"preproc_fast_restarts", "4"});
+    auto staged_opts = kQuiet;
+    staged_opts.emplace_back("heu_lpg_deterministic_restarts", "8");
+    staged_opts.emplace_back("preproc_fast_restarts", "4");
     auto staged = staged_model.solve(staged_opts);
     REQUIRE(staged.has_solution());
     REQUIRE_THAT(staged.objective, WithinAbs(base.objective, 1e-6));
@@ -839,10 +1413,10 @@ TEST_CASE("Model: mip_max_nodes limit is surfaced as non-error status", "[model]
     model.set_profits(profits);
     model.add_capacity_resource(demands, 3.0);
 
-    auto opts = quiet;
-    opts.push_back({"threads", "1"});
-    opts.push_back({"random_seed", "0"});
-    opts.push_back({"mip_max_nodes", "1"});
+    auto opts = kQuiet;
+    opts.emplace_back("threads", "1");
+    opts.emplace_back("random_seed", "0");
+    opts.emplace_back("mip_max_nodes", "1");
 
     auto r = model.solve(opts);
     if (r.status == cptp::SolveResult::Status::Error) {
@@ -851,4 +1425,67 @@ TEST_CASE("Model: mip_max_nodes limit is surfaced as non-error status", "[model]
             "assertion");
         return;
     }
+}
+
+// A root-only solve with one separation round stops far from optimal
+// (simon-workstation: objective -20665, bound -219062, so a gap of 9.6, i.e.
+// 960%, in about a second). The gap is HiGHS's fraction, not a hundredth of it.
+TEST_CASE("Model: gap is the relative gap as a fraction (#187)", "[model][limits]") {
+    cptp::Model model;
+    model.set_problem(cptp::io::load("benchmarks/instances/spprclib/B-n52-k7-15.sppcc"));
+    const cptp::SolverOptions opts = {
+        {"output_flag", "false"},
+        {"time_limit", "60"},
+        {"threads", "1"},
+        {"random_seed", "0"},
+        {"mip_max_nodes", "1"},
+        {"root_sepa_rounds", "1"},
+        {"root_sepa_stall", "unlimited"},
+    };
+    const auto r = model.solve(opts);
+    REQUIRE(r.has_solution());
+    REQUIRE(!r.is_optimal());
+    REQUIRE(std::isfinite(r.bound));
+    const double expected = std::abs(r.objective - r.bound) / std::abs(r.objective);
+    INFO("objective " << r.objective << ", bound " << r.bound << ", gap " << r.gap);
+    CHECK(expected > 0.01);
+    CHECK_THAT(r.gap, WithinAbs(expected, 1e-6 * expected));
+}
+
+// The LP-guided heuristic gets HiGHS's incumbent whenever HiGHS has one
+// (#197): HiGHS filled mip_solution only for the solution callbacks cptp does
+// not start, so every call had none. A weak root makes the search branch, and
+// the heuristic runs before every dive. With heu_ws the warm start is the
+// incumbent from the start; without it HiGHS's own heuristics find one at the
+// root (simon-mac-mini: 4 and 2 calls, every one with the incumbent).
+TEST_CASE("Model: the LP-guided heuristic receives HiGHS's incumbent (#197)",
+          "[model][heuristic]") {
+    cptp::Model model;
+    model.set_problem(cptp::io::load("benchmarks/instances/spprclib/B-n52-k7-15.sppcc"));
+    const char* heu_ws = GENERATE("true", "false");
+    INFO("heu_ws " << heu_ws);
+    const cptp::SolverOptions opts = {
+        {"output_flag", "true"},        {"time_limit", "60"},     {"threads", "1"},
+        {"random_seed", "0"},           {"mip_max_nodes", "300"}, {"root_sepa_rounds", "1"},
+        {"heu_lpg_node_interval", "1"}, {"heu_ws", heu_ws},
+    };
+    // The Model's logger writes to std::cout.
+    std::ostringstream log;
+    {
+        struct CoutRedirect {
+            std::streambuf* old;
+            ~CoutRedirect() { std::cout.rdbuf(old); }
+        } redirect{std::cout.rdbuf(log.rdbuf())};
+        const auto r = model.solve(opts);
+        REQUIRE(r.has_solution());
+    }
+    const std::string text = log.str();
+    INFO(text);
+    const std::regex line(R"(Heuristic:  calls=(\d+)  with_incumbent=(\d+))");
+    std::smatch m;
+    REQUIRE(std::regex_search(text, m, line));
+    const int64_t calls = std::stoll(m[1].str());
+    const int64_t with_incumbent = std::stoll(m[2].str());
+    REQUIRE(calls > 0);
+    REQUIRE(with_incumbent == calls);
 }

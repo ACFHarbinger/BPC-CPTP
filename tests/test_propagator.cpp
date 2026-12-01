@@ -3,6 +3,7 @@
 #include "model/highs_bridge.h"
 #include "model/model.h"
 #include "preprocess/edge_elimination.h"
+#include "test_threads.h"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/matchers/catch_matchers_floating_point.hpp>
@@ -25,9 +26,9 @@ TEST_CASE("forward_labeling from depot gives finite bounds for reachable nodes",
     REQUIRE(bounds[prob.depot()] <= -prob.profit(prob.depot()) + 1e-6);
 
     // All nodes should be reachable in a small complete-ish graph
-    constexpr double inf = std::numeric_limits<double>::infinity();
+    constexpr double kInf = std::numeric_limits<double>::infinity();
     for (int32_t i = 0; i < prob.num_nodes(); ++i) {
-        REQUIRE(bounds[i] < inf);
+        REQUIRE(bounds[i] < kInf);
     }
 }
 
@@ -56,7 +57,7 @@ TEST_CASE("forward_labeling from non-depot source", "[labeling]") {
 TEST_CASE("edge_elimination with infinite UB eliminates nothing", "[elimination]") {
     auto prob = cptp::io::load("tests/data/tiny4.txt");
     auto fwd = cptp::preprocess::forward_labeling(prob, prob.depot());
-    auto bwd = fwd;
+    const auto& bwd = fwd;
     double correction = prob.profit(prob.depot());
 
     auto eliminated = cptp::preprocess::edge_elimination(
@@ -70,7 +71,7 @@ TEST_CASE("edge_elimination with infinite UB eliminates nothing", "[elimination]
 TEST_CASE("edge_elimination with very tight UB eliminates edges", "[elimination]") {
     auto prob = cptp::io::load("tests/data/tiny4.txt");
     auto fwd = cptp::preprocess::forward_labeling(prob, prob.depot());
-    auto bwd = fwd;
+    const auto& bwd = fwd;
     double correction = prob.profit(prob.depot());
 
     // Use a very tight upper bound — should eliminate some edges
@@ -81,8 +82,9 @@ TEST_CASE("edge_elimination with very tight UB eliminates edges", "[elimination]
     // At least some edges should be eliminated with a tight bound
     int count = 0;
     for (int32_t e = 0; e < prob.num_edges(); ++e) {
-        if (eliminated[e])
+        if (eliminated[e]) {
             count++;
+        }
     }
     // On tiny4 with tight bound, some high-cost edges should be eliminated
     // (exact count depends on instance, just verify it runs without error)
@@ -100,7 +102,7 @@ TEST_CASE("edge_elimination preserves optimal tour edges", "[elimination]") {
     REQUIRE(result.is_optimal());
 
     auto fwd = cptp::preprocess::forward_labeling(prob, prob.depot());
-    auto bwd = fwd;
+    const auto& bwd = fwd;
     double correction = prob.profit(prob.depot());
 
     auto eliminated =
@@ -167,10 +169,12 @@ TEST_CASE("labeling_from with scaled costs gives scaled bounds", "[labeling]") {
     // Double all costs and profits → bounds should double
     std::vector<double> scaled_costs(m);
     std::vector<double> scaled_profits(n);
-    for (int32_t e = 0; e < m; ++e)
+    for (int32_t e = 0; e < m; ++e) {
         scaled_costs[e] = prob.edge_cost(e) * 2.0;
-    for (int32_t i = 0; i < n; ++i)
+    }
+    for (int32_t i = 0; i < n; ++i) {
         scaled_profits[i] = prob.profit(i) * 2.0;
+    }
 
     auto original =
         cptp::preprocess::labeling_from(prob, prob.depot(), prob.edge_costs(), prob.profits());
@@ -201,16 +205,15 @@ TEST_CASE("labeling_from with forbidden node gives higher bound", "[labeling]") 
     // Non-forbidden, non-depot nodes should have bounds >= the normal bounds
     // (fewer profitable paths available when a node is forbidden)
     for (int32_t i = 0; i < n; ++i) {
-        if (i == forbidden || i == prob.depot())
+        if (i == forbidden || i == prob.depot()) {
             continue;
+        }
         REQUIRE(bounds[i] >= normal[i] - 1e-6);
     }
 }
 
 TEST_CASE("labeling_from with custom costs on path instance", "[labeling]") {
     auto prob = cptp::io::load("tests/data/tiny4_path.txt");
-    const int32_t m = prob.num_edges();
-    const int32_t n = prob.num_nodes();
 
     // Default overload matches custom overload on path instance too
     auto default_bounds = cptp::preprocess::labeling_from(prob, prob.source());
@@ -240,8 +243,9 @@ TEST_CASE("labeling_from with negative costs finds shorter paths", "[labeling]")
 
     // Halve all edge costs — bounds should decrease (cheaper paths)
     std::vector<double> cheap_costs(m);
-    for (int32_t e = 0; e < m; ++e)
+    for (int32_t e = 0; e < m; ++e) {
         cheap_costs[e] = prob.edge_cost(e) * 0.5;
+    }
 
     auto cheaper = cptp::preprocess::labeling_from(prob, prob.depot(), cheap_costs, prob.profits());
 
@@ -304,7 +308,7 @@ TEST_CASE("solver handles labeling budget exhaustion", "[labeling]") {
 
 // ─── Propagator integration tests ───
 
-static const cptp::SolverOptions quiet = {
+static const cptp::SolverOptions kQuiet = {
     {"time_limit", "30"},
     {"output_flag", "false"},
 };
@@ -313,9 +317,11 @@ static cptp::SolveResult solve_instance(const char* path, const cptp::SolverOpti
     auto prob = cptp::io::load(path);
     cptp::Model model;
     model.set_problem(std::move(prob));
-    auto opts = quiet;
-    for (const auto& kv : extra)
+    auto opts = kQuiet;
+    opts.emplace_back("threads", cptp::test::kTestThreads);
+    for (const auto& kv : extra) {
         opts.push_back(kv);
+    }
     return model.solve(opts);
 }
 
@@ -340,14 +346,14 @@ TEST_CASE("All-pairs and default produce same objective", "[propagator][all_pair
     REQUIRE_THAT(r_default.objective, WithinAbs(r_ap.objective, 1e-6));
 }
 
-TEST_CASE("Propagator on larger instance B-n45-k6-54", "[propagator][slow]") {
+TEST_CASE("Propagator on larger instance B-n45-k6-54", "[propagator][slow][procs4]") {
     auto r =
         solve_instance("benchmarks/instances/spprclib/B-n45-k6-54.sppcc", {{"time_limit", "60"}});
     REQUIRE(r.is_optimal());
     REQUIRE_THAT(r.objective, WithinAbs(-74278.0, 1.0));
 }
 
-TEST_CASE("All-pairs on larger instance B-n45-k6-54", "[propagator][all_pairs][slow]") {
+TEST_CASE("All-pairs on larger instance B-n45-k6-54", "[propagator][all_pairs][slow][procs4]") {
     auto r = solve_instance("benchmarks/instances/spprclib/B-n45-k6-54.sppcc",
                             {{"time_limit", "60"}, {"all_pairs_bounds", "true"}});
     REQUIRE(r.is_optimal());
@@ -431,7 +437,8 @@ TEST_CASE("RC-fixing with integer obj tightening preserves optimal on path",
     REQUIRE_THAT(r_default.objective, WithinAbs(r_rc.objective, 1e-6));
 }
 
-TEST_CASE("RC-fixing with integer obj on B-n45-k6-54", "[propagator][obj_integrality][slow]") {
+TEST_CASE("RC-fixing with integer obj on B-n45-k6-54",
+          "[propagator][obj_integrality][slow][procs4]") {
     auto r = solve_instance("benchmarks/instances/spprclib/B-n45-k6-54.sppcc",
                             {{"time_limit", "60"}, {"rc_fixing", "adaptive"}});
     REQUIRE(r.is_optimal());

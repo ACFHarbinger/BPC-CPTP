@@ -1,14 +1,19 @@
 #include "model/model.h"
 
 #include "model/highs_bridge.h"
+#include "model/hyperplane.h"
+#include "model/options.h"
 #include "parallel/parallel.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <chrono>
 #include <cmath>
 #include <map>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string_view>
 #include <thread>
 
@@ -17,7 +22,6 @@
 #endif
 
 #include "heuristic/primal_heuristic.h"
-#include "mip/HighsMipSolverData.h"
 #include "mip/HighsUserSeparator.h"
 #include "preprocess/edge_elimination.h"
 #include "sep/comb_separator.h"
@@ -26,6 +30,7 @@
 #include "sep/rglm_separator.h"
 #include "sep/sec_separator.h"
 #include "sep/spi_separator.h"
+#include "sep/xcover_separator.h"
 #include "util/timer.h"
 
 namespace cptp {
@@ -45,20 +50,23 @@ bool has_feasible_heuristic(const heuristic::HeuristicResult& r) {
 unsigned detect_physical_cores() {
 #ifdef __linux__
     long n = sysconf(_SC_NPROCESSORS_ONLN);
-    if (n > 0)
+    if (n > 0) {
         return static_cast<unsigned>(n);
+    }
 #endif
     unsigned logical = std::thread::hardware_concurrency();
     return (logical > 0) ? logical : 1u;
 }
 
 std::string join_tokens(const std::vector<std::string>& tokens, std::string_view delim = " ") {
-    if (tokens.empty())
+    if (tokens.empty()) {
         return {};
+    }
     std::ostringstream oss;
     for (size_t i = 0; i < tokens.size(); ++i) {
-        if (i)
+        if (i) {
             oss << delim;
+        }
         oss << tokens[i];
     }
     return oss.str();
@@ -66,198 +74,34 @@ std::string join_tokens(const std::vector<std::string>& tokens, std::string_view
 
 constexpr int32_t kWarmStartLsStartsPerThread = 4;
 
-void configure_hyperplane_branching(const Problem& problem, HiGHSBridge& bridge, Logger& logger,
-                                    std::string& branch_hyper, int32_t hyper_sb_max_depth,
-                                    int32_t hyper_sb_iter_limit, int32_t hyper_sb_min_reliable,
-                                    int32_t hyper_sb_max_candidates) {
-    // Hyperplane branching: dynamic constraint branching
-    static constexpr std::string_view valid_modes[] = {"off",    "pairs",       "clusters",
+/// Sets an unknown `branch_hyper` mode to "off", with a warning.
+void normalize_branch_hyper(Logger& logger, std::string& branch_hyper) {
+    static constexpr std::string_view kValidModes[] = {"off",    "pairs",       "clusters",
                                                        "demand", "cardinality", "all"};
-    if (std::find(std::begin(valid_modes), std::end(valid_modes), branch_hyper) ==
-        std::end(valid_modes)) {
+    if (std::ranges::find(kValidModes, branch_hyper) == std::end(kValidModes)) {
         logger.log("Warning: unknown branch_hyper mode '{}', using 'off'", branch_hyper);
         branch_hyper = "off";
     }
-    if (branch_hyper == "off") {
-        // Ensure no stale global hyperplane callback leaks from prior solves.
-        HighsUserSeparator::setBranchingCallback({});
-        HighsUserSeparator::clearStack();
-        return;
+}
+
+RCFixingStrategy parse_rc_fixing(const std::string& value) {
+    if (value == "off") {
+        return RCFixingStrategy::off;
     }
-
-    HighsUserSeparator::StrongBranchConfig sb_cfg;
-    sb_cfg.max_depth = hyper_sb_max_depth;
-    sb_cfg.iter_limit = hyper_sb_iter_limit;
-    sb_cfg.min_reliable = hyper_sb_min_reliable;
-    sb_cfg.max_sb_candidates = hyper_sb_max_candidates;
-    HighsUserSeparator::setStrongBranchConfig(sb_cfg);
-
-    const int32_t n = bridge.num_nodes();
-    const int32_t y_off = bridge.y_offset();
-    const auto& graph = problem.graph();
-
-    std::vector<double> demands(n, 0.0);
-    for (int32_t i = 0; i < n; ++i)
-        demands[i] = problem.demand(i);
-
-    // Ryan-Foster pairs: for each non-depot node, pair with nearest neighbor.
-    struct Pair {
-        int32_t i, j;
-    };
-    std::vector<Pair> rf_pairs;
-    if (branch_hyper == "pairs" || branch_hyper == "all") {
-        std::vector<bool> paired(n, false);
-        for (int32_t i = 0; i < n; ++i) {
-            if (i == problem.source())
-                continue;
-            double best_cost = std::numeric_limits<double>::infinity();
-            int32_t best_j = -1;
-            for (auto e : graph.incident_edges(i)) {
-                int32_t u = graph.edge_source(e);
-                int32_t v = graph.edge_target(e);
-                int32_t nb = (u == i) ? v : u;
-                if (nb == problem.source())
-                    continue;
-                double c = problem.edge_cost(e);
-                if (c < best_cost) {
-                    best_cost = c;
-                    best_j = nb;
-                }
-            }
-            if (best_j >= 0) {
-                // Deduplicate: only add (min, max) pairs.
-                int32_t lo = std::min(i, best_j);
-                int32_t hi = std::max(i, best_j);
-                if (!paired[lo] && !paired[hi]) {
-                    rf_pairs.push_back({lo, hi});
-                    paired[lo] = true;
-                    paired[hi] = true;
-                }
-            }
-        }
+    if (value == "root_only") {
+        return RCFixingStrategy::root_only;
     }
-
-    // Greedy nearest-neighbor clusters of size ~4.
-    std::vector<std::vector<int32_t>> clusters;
-    if (branch_hyper == "clusters" || branch_hyper == "all") {
-        constexpr int32_t CLUSTER_SIZE = 4;
-        std::vector<bool> assigned(n, false);
-        assigned[problem.source()] = true;
-
-        // Sort nodes by demand (descending) to seed clusters.
-        std::vector<int32_t> nodes_by_demand;
-        for (int32_t i = 0; i < n; ++i) {
-            if (i != problem.source())
-                nodes_by_demand.push_back(i);
-        }
-        std::sort(nodes_by_demand.begin(), nodes_by_demand.end(),
-                  [&](int32_t a, int32_t b) { return demands[a] > demands[b]; });
-
-        for (int32_t seed : nodes_by_demand) {
-            if (assigned[seed])
-                continue;
-            std::vector<int32_t> cluster = {seed};
-            assigned[seed] = true;
-
-            // Add nearest unassigned neighbors.
-            while (static_cast<int32_t>(cluster.size()) < CLUSTER_SIZE) {
-                double best_cost = std::numeric_limits<double>::infinity();
-                int32_t best_nb = -1;
-                for (int32_t ci : cluster) {
-                    for (auto e : graph.incident_edges(ci)) {
-                        int32_t u = graph.edge_source(e);
-                        int32_t v = graph.edge_target(e);
-                        int32_t nb = (u == ci) ? v : u;
-                        if (assigned[nb])
-                            continue;
-                        double c = problem.edge_cost(e);
-                        if (c < best_cost) {
-                            best_cost = c;
-                            best_nb = nb;
-                        }
-                    }
-                }
-                if (best_nb < 0)
-                    break;
-                cluster.push_back(best_nb);
-                assigned[best_nb] = true;
-            }
-            if (cluster.size() >= 2) {
-                clusters.push_back(std::move(cluster));
-            }
-        }
+    if (value == "on_ub_improvement") {
+        return RCFixingStrategy::on_ub_improvement;
     }
-
-    HighsUserSeparator::setBranchingCallback(
-        [y_off, n, source = problem.source(), demands = std::move(demands), branch_hyper,
-         rf_pairs = std::move(rf_pairs),
-         clusters = std::move(clusters)](const HighsMipSolver& mipsolver)
-            -> std::vector<HighsUserSeparator::HyperplaneCandidate> {
-            const auto& sol = mipsolver.mipdata_->getLp().getSolution().col_value;
-            std::vector<HighsUserSeparator::HyperplaneCandidate> result;
-
-            if (branch_hyper == "pairs" || branch_hyper == "all") {
-                for (auto& [pi, pj] : rf_pairs) {
-                    double yi = sol[y_off + pi], yj = sol[y_off + pj];
-                    // Skip if either variable is near-integer.
-                    if (yi < 0.05 || yi > 0.95 || yj < 0.05 || yj > 0.95)
-                        continue;
-                    HighsUserSeparator::HyperplaneCandidate c;
-                    c.indices = {static_cast<HighsInt>(y_off + pi),
-                                 static_cast<HighsInt>(y_off + pj)};
-                    c.values = {1.0, 1.0};
-                    c.name = "pair_" + std::to_string(pi) + "_" + std::to_string(pj);
-                    result.push_back(std::move(c));
-                }
-            }
-            if (branch_hyper == "clusters" || branch_hyper == "all") {
-                for (size_t k = 0; k < clusters.size(); ++k) {
-                    auto& cluster = clusters[k];
-                    // Cluster demand hyperplane: sum(demand_i * y_i) for i in cluster.
-                    HighsUserSeparator::HyperplaneCandidate c;
-                    c.name = "cluster_" + std::to_string(k);
-                    double total_demand = 0.0;
-                    for (int32_t i : cluster) {
-                        if (demands[i] > 0) {
-                            c.indices.push_back(y_off + i);
-                            c.values.push_back(demands[i]);
-                            total_demand += demands[i] * sol[y_off + i];
-                        }
-                    }
-                    if (!c.indices.empty()) {
-                        double frac = total_demand - std::floor(total_demand);
-                        if (frac > 0.01 && frac < 0.99)
-                            result.push_back(std::move(c));
-                    }
-                }
-            }
-            if (branch_hyper == "demand" || branch_hyper == "all") {
-                HighsUserSeparator::HyperplaneCandidate c;
-                c.name = "demand";
-                for (int32_t i = 0; i < n; ++i) {
-                    if (i == source)
-                        continue;  // skip depot
-                    if (demands[i] > 0) {
-                        c.indices.push_back(y_off + i);
-                        c.values.push_back(demands[i]);
-                    }
-                }
-                if (!c.indices.empty())
-                    result.push_back(std::move(c));
-            }
-            if (branch_hyper == "cardinality" || branch_hyper == "all") {
-                HighsUserSeparator::HyperplaneCandidate c;
-                c.name = "cardinality";
-                for (int32_t i = 0; i < n; ++i) {
-                    if (i == source)
-                        continue;  // skip depot
-                    c.indices.push_back(y_off + i);
-                    c.values.push_back(1.0);
-                }
-                result.push_back(std::move(c));
-            }
-            return result;
-        });
+    if (value == "periodic") {
+        return RCFixingStrategy::periodic;
+    }
+    if (value == "adaptive") {
+        return RCFixingStrategy::adaptive;
+    }
+    throw std::invalid_argument(
+        "rc_fixing must be off, root_only, on_ub_improvement, periodic or adaptive, not " + value);
 }
 
 }  // namespace
@@ -308,27 +152,34 @@ void Model::add_capacity_resource(std::span<const double> demands, double limit)
 }
 
 void Model::build_problem() {
-    if (built_)
+    if (built_) {
         return;
+    }
 
-    // Use demands/capacity from first capacity resource, or defaults
-    std::vector<double> demands(num_nodes_, 0.0);
-    double capacity = 1e18;
-
+    // One capacity row per capacity resource, in the order added; with none,
+    // a single unbounded row.
+    std::vector<std::vector<double>> demand_rows;
+    std::vector<double> capacities;
     for (const auto& res : resources_) {
         if (res.type == Resource::Type::Capacity) {
-            demands = res.node_consumption;
-            capacity = res.limit;
-            break;
+            demand_rows.push_back(res.node_consumption);
+            capacities.push_back(res.limit);
         }
     }
-
-    if (profits_.empty()) {
-        profits_.assign(num_nodes_, 0.0);
+    if (demand_rows.empty()) {
+        demand_rows.emplace_back(num_nodes_, 0.0);
+        capacities.push_back(1e18);
     }
 
-    problem_.build(num_nodes_, edges_, std::move(edge_costs_), std::move(profits_),
-                   std::move(demands), capacity, source_, target_);
+    // Copy the inputs: build may throw, and the Model must keep them for the
+    // next build (after a failed one, or after a later setter call).
+    std::vector<double> profits = profits_;
+    if (profits.empty()) {
+        profits.assign(num_nodes_, 0.0);
+    }
+
+    problem_.build(num_nodes_, edges_, edge_costs_, std::move(profits), std::move(demand_rows),
+                   std::move(capacities), source_, target_);
     built_ = true;
 }
 
@@ -336,12 +187,13 @@ SolveResult Model::solve(const SolverOptions& options) {
     build_problem();
 
     Timer timer;
+    const auto solve_start = std::chrono::steady_clock::now();
 
     int32_t random_seed = 0;
     bool output_flag = true;
     for (const auto& [key, value] : options) {
         if (key == "output_flag") {
-            output_flag = (value == "true" || value == "1");
+            output_flag = parse_bool_option(key, value);
         }
     }
     logger_.set_enabled(output_flag);
@@ -363,6 +215,8 @@ SolveResult Model::solve(const SolverOptions& options) {
     int32_t separation_interval = 1;
     double separation_tol = sep::kDefaultFracTol;
     int32_t max_cuts_per_round = 10;
+    // HiGHS's root cut loop on the main MIP (#150): HiGHS's limits by default.
+    RootSeparationLimits root_limits;
 
     // --- Heuristics: warm-start ---
     bool heu_ws = true;
@@ -371,7 +225,7 @@ SolveResult Model::solve(const SolverOptions& options) {
     // --- Heuristics: LP-guided ---
     bool heu_lpg = true;
     int heu_lpg_strategy = 0;
-    double heu_lpg_budget_ms = 20.0;
+    double heu_lpg_budget_ms = 0.0;  // per callback; 0 = no limit (#217)
     int64_t heu_lpg_node_interval = 200;
     int32_t heu_lpg_deterministic_restarts = 32;
     double heu_lpg_edge_threshold = 0.1;
@@ -392,38 +246,50 @@ SolveResult Model::solve(const SolverOptions& options) {
 
     // --- Labeling work limit ---
     int64_t labeling_max_queue_pops = 1'000'000;
+    // Capacity rows the labeling bounds come from (#101). `first` by
+    // measurement (#104: 10 binding multicap instances x m = 2, 5, 10, median
+    // ratios vs first): `all` gains mainly at m = 10 (more fixings on 5/10, at
+    // 1.18x total time), `surrogate` costs ~1.5x labeling time and ~1.0x total
+    // with more fixings on one instance only, and `vector` costs 3x at m = 10
+    // with labelings of up to 972 s (#115).
+    std::string labeling_rows = "first";
+    // How edge elimination joins the labeling's two halves (#144): `min`
+    // takes each half at its cheapest label, `load` joins row 0's fronts so
+    // the halves together fit Q_0. labeling_2cycle forbids u -> v -> u in the
+    // single-row labelings. By measurement (#144: 10 binding multicap
+    // instances, m = 2, Mac mini): `load` eliminates edges at the warm-start
+    // UB on 6/10 (up to 1273/1770) at 0.98-1.37x labeling time (median ~1.1x,
+    // at most +4 ms); 2-cycle elimination eliminates more still, but its
+    // labeling takes up to 73x as long (13 s on B-n57-k7-20), so it is off.
+    bool join_by_load = true;
+    bool labeling_2cycle = false;
 
     // --- Cut families ---
-    bool enable_sec = true;
-    bool enable_rci = true;
-    bool enable_multistar = true;
-    bool enable_comb = false;
-    bool enable_rglm = false;
-    bool enable_spi = false;
+    CutFamilyFlags cut_flags;
     int32_t max_cuts_sec = -1;
     int32_t max_cuts_rci = -1;
     int32_t max_cuts_multistar = -1;
     int32_t max_cuts_comb = -1;
     int32_t max_cuts_rglm = -1;
     int32_t max_cuts_spi = -1;
+    // Capacity rows the capacity cut families build cuts from (#91). `all` by
+    // measurement (#99, on #86): row 0 alone left ~8% more root gap and ~1.3x
+    // the nodes on the m = 2, 5, 10 smoke set; most_violated tied at the median
+    // with a worse upper quartile in nodes and time.
+    std::string capacity_cut_rows = "all";
 
     // --- Other ---
     std::string branch_hyper = "off";
     double cutoff = std::numeric_limits<double>::infinity();
     int32_t preproc_fast_restarts = 12;
-    int32_t hyper_sb_max_depth = 0;
-    int32_t hyper_sb_iter_limit = 100;
-    int32_t hyper_sb_min_reliable = 4;
-    int32_t hyper_sb_max_candidates = 3;
 
     double user_time_limit = -1.0;  // -1 = no limit specified
 
     std::map<std::string, std::string> accepted_highs_options;
     bool threads_option_explicit = false;
 
-    auto parse_bool = [](const std::string& v) { return v == "true" || v == "1"; };
-
     for (const auto& [key, value] : options) {
+        auto parse_bool = [&key](const std::string& v) { return parse_bool_option(key, v); };
         if (key == "presolve") {
             if (value != "off" && value != "false" && value != "0") {
                 logger_.log(
@@ -465,6 +331,9 @@ SolveResult Model::solve(const SolverOptions& options) {
         }
         if (key == "max_cuts_per_round") {
             max_cuts_per_round = std::stoi(value);
+            continue;
+        }
+        if (root_limits.parse(key, value)) {
             continue;
         }
         // --- Heuristics: warm-start ---
@@ -533,20 +402,11 @@ SolveResult Model::solve(const SolverOptions& options) {
         }
         // --- RC fixing ---
         if (key == "rc_fixing") {
-            if (value == "root_only")
-                rc_settings.strategy = RCFixingStrategy::root_only;
-            else if (value == "on_ub_improvement")
-                rc_settings.strategy = RCFixingStrategy::on_ub_improvement;
-            else if (value == "periodic")
-                rc_settings.strategy = RCFixingStrategy::periodic;
-            else if (value == "adaptive")
-                rc_settings.strategy = RCFixingStrategy::adaptive;
-            else
-                rc_settings.strategy = RCFixingStrategy::off;
+            rc_settings.strategy = parse_rc_fixing(value);
             continue;
         }
         if (key == "rc_fixing_interval") {
-            rc_settings.periodic_interval = std::stoi(value);
+            rc_settings.periodic_interval = parse_positive_int_option(key, value);
             continue;
         }
         if (key == "rc_fixing_to_one") {
@@ -557,29 +417,26 @@ SolveResult Model::solve(const SolverOptions& options) {
             labeling_max_queue_pops = std::stoll(value);
             continue;
         }
+        if (key == "labeling_rows") {
+            preprocess::parse_label_rows(value);  // reject an unknown value here
+            labeling_rows = value;
+            continue;
+        }
+        if (key == "labeling_join") {
+            join_by_load = preprocess::parse_join_by_load(value);
+            continue;
+        }
+        if (key == "labeling_2cycle") {
+            labeling_2cycle = parse_bool(value);
+            continue;
+        }
         // --- Cut families ---
-        if (key == "enable_sec") {
-            enable_sec = parse_bool(value);
+        if (cut_flags.parse(key, value)) {
             continue;
         }
-        if (key == "enable_rci") {
-            enable_rci = parse_bool(value);
-            continue;
-        }
-        if (key == "enable_multistar") {
-            enable_multistar = parse_bool(value);
-            continue;
-        }
-        if (key == "enable_comb") {
-            enable_comb = parse_bool(value);
-            continue;
-        }
-        if (key == "enable_rglm") {
-            enable_rglm = parse_bool(value);
-            continue;
-        }
-        if (key == "enable_spi") {
-            enable_spi = parse_bool(value);
+        if (key == "capacity_cut_rows") {
+            sep::parse_capacity_rows(value);  // reject an unknown value here
+            capacity_cut_rows = value;
             continue;
         }
         if (key == "max_cuts_sec") {
@@ -609,6 +466,10 @@ SolveResult Model::solve(const SolverOptions& options) {
         // --- Other ---
         if (key == "cutoff") {
             cutoff = std::stod(value);
+            // NaN would accept no tour at all (#196).
+            if (std::isnan(cutoff)) {
+                throw std::invalid_argument("cutoff must be a number, not " + value);
+            }
             continue;
         }
         if (key == "branch_hyper") {
@@ -617,22 +478,6 @@ SolveResult Model::solve(const SolverOptions& options) {
         }
         if (key == "preproc_fast_restarts") {
             preproc_fast_restarts = std::stoi(value);
-            continue;
-        }
-        if (key == "branch_hyper_sb_max_depth") {
-            hyper_sb_max_depth = std::stoi(value);
-            continue;
-        }
-        if (key == "branch_hyper_sb_iter_limit") {
-            hyper_sb_iter_limit = std::stoi(value);
-            continue;
-        }
-        if (key == "branch_hyper_sb_min_reliable") {
-            hyper_sb_min_reliable = std::stoi(value);
-            continue;
-        }
-        if (key == "branch_hyper_sb_max_candidates") {
-            hyper_sb_max_candidates = std::stoi(value);
             continue;
         }
         if (key == "output_flag") {
@@ -657,10 +502,18 @@ SolveResult Model::solve(const SolverOptions& options) {
             logger_.log("Warning: HiGHS rejected option {} = {}", key, value);
         } else {
             accepted_highs_options[key] = value;
-            if (key == "threads")
+            if (key == "threads") {
                 threads_option_explicit = true;
+            }
         }
     }
+
+    // HiGHS's own `parallel` default ("choose") stands: its parallel tree
+    // search is on unless the user sets parallel=off. The callbacks are safe
+    // under it (#152, #153) and it was faster on the #154 smoke set.
+
+    // Before the settings line is built, so it reports the mode that runs.
+    normalize_branch_hyper(logger_, branch_hyper);
 
     // Cascading disables: labeling_elim_bounds=false disables bounds-dependent
     // features
@@ -678,10 +531,6 @@ SolveResult Model::solve(const SolverOptions& options) {
     heu_lpg_node_interval = std::max<int64_t>(1, heu_lpg_node_interval);
     heu_lpg_deterministic_restarts = std::max<int32_t>(1, heu_lpg_deterministic_restarts);
     heu_ws_ls_max_iter = std::max<int32_t>(1, heu_ws_ls_max_iter);
-    hyper_sb_iter_limit = std::max<int32_t>(1, hyper_sb_iter_limit);
-    hyper_sb_min_reliable = std::max<int32_t>(1, hyper_sb_min_reliable);
-    hyper_sb_max_candidates = std::max<int32_t>(1, hyper_sb_max_candidates);
-    hyper_sb_max_depth = std::max<int32_t>(0, hyper_sb_max_depth);
     HighsInt highs_threads_option = 0;
     if (highs.getOptionValue("threads", highs_threads_option) != HighsStatus::kOk) {
         highs_threads_option = 0;
@@ -720,55 +569,83 @@ SolveResult Model::solve(const SolverOptions& options) {
     const char* simd_str =
 #ifdef __AVX512F__
         ", AVX-512";
-#elif defined(__AVX2__)
+#elifdef __AVX2__
         ", AVX2";
-#elif defined(__AVX__)
+#elifdef __AVX__
         ", AVX";
-#elif defined(__SSE4_2__)
+#elifdef __SSE4_2__
         ", SSE4.2";
 #else
         "";
 #endif
     std::string highs_githash = highs.githash();
-    if (highs_githash.empty())
+    if (highs_githash.empty()) {
         highs_githash = "unknown";
+    }
     logger_.log("Running HiGHS {} (git hash: {})", highs.version(), highs_githash);
     logger_.log(
         "Thread count: {} physical cores, {} logical processors, using up to {} "
         "threads{}",
         physical_cores, logical_threads, preproc_thread_limit, simd_str);
 
+    const auto label_rows = preprocess::parse_label_rows(labeling_rows);
+    // The labelings (#115, #143) and the stage-4 local search (#143) stop at
+    // the solve's time limit. A limit past ~30 years (inf too) is none, so
+    // the conversion cannot overflow.
+    const preprocess::LabelingDeadline labeling_deadline =
+        user_time_limit > 0.0 && user_time_limit < 1e9
+            ? solve_start + std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                                std::chrono::duration<double>(user_time_limit))
+            : preprocess::kNoLabelingDeadline;
     std::vector<std::string> nondefault_settings;
     if (random_seed != 0) {
         nondefault_settings.push_back("random_seed=" + std::to_string(random_seed));
     }
-    nondefault_settings.push_back("presolve=off");
-    if (!labeling_elim_bounds)
-        nondefault_settings.push_back("labeling_elim_bounds=off");
-    if (labeling_max_queue_pops != 1'000'000)
+    nondefault_settings.emplace_back("presolve=off");
+    if (!labeling_elim_bounds) {
+        nondefault_settings.emplace_back("labeling_elim_bounds=off");
+    }
+    if (labeling_max_queue_pops != 1'000'000) {
         nondefault_settings.push_back("labeling_max_queue_pops=" +
                                       std::to_string(labeling_max_queue_pops));
-    if (all_pairs_bounds)
-        nondefault_settings.push_back("all_pairs_bounds=on");
-    if (!edge_elimination)
-        nondefault_settings.push_back("edge_elimination=off");
-    if (!edge_elimination_nodes)
-        nondefault_settings.push_back("edge_elimination_nodes=off");
-    if (!bounds_propagation)
-        nondefault_settings.push_back("bounds_propagation=off");
+    }
+    if (labeling_rows != "first") {
+        nondefault_settings.push_back("labeling_rows=" + labeling_rows);
+    }
+    if (!join_by_load) {
+        nondefault_settings.emplace_back("labeling_join=min");
+    }
+    if (labeling_2cycle) {
+        nondefault_settings.emplace_back("labeling_2cycle=on");
+    }
+    if (all_pairs_bounds) {
+        nondefault_settings.emplace_back("all_pairs_bounds=on");
+    }
+    if (!edge_elimination) {
+        nondefault_settings.emplace_back("edge_elimination=off");
+    }
+    if (!edge_elimination_nodes) {
+        nondefault_settings.emplace_back("edge_elimination_nodes=off");
+    }
+    if (!bounds_propagation) {
+        nondefault_settings.emplace_back("bounds_propagation=off");
+    }
     if (separation_interval != 1) {
         nondefault_settings.push_back("separation_interval=" + std::to_string(separation_interval));
     }
     if (max_cuts_per_round != 10) {
         nondefault_settings.push_back("max_cuts_per_round=" + std::to_string(max_cuts_per_round));
     }
-    if (!heu_ws)
-        nondefault_settings.push_back("heu_ws=off");
+    root_limits.append_nondefault(nondefault_settings);
+    if (!heu_ws) {
+        nondefault_settings.emplace_back("heu_ws=off");
+    }
     if (heu_ws_ls_max_iter != 1000) {
         nondefault_settings.push_back("heu_ws_ls_max_iter=" + std::to_string(heu_ws_ls_max_iter));
     }
-    if (!heu_lpg)
-        nondefault_settings.push_back("heu_lpg=off");
+    if (!heu_lpg) {
+        nondefault_settings.emplace_back("heu_lpg=off");
+    }
     if (heu_lpg_strategy != 0) {
         nondefault_settings.push_back("heu_lpg_strategy=" + std::to_string(heu_lpg_strategy));
     }
@@ -780,29 +657,38 @@ SolveResult Model::solve(const SolverOptions& options) {
         nondefault_settings.push_back("heu_lpg_deterministic_restarts=" +
                                       std::to_string(heu_lpg_deterministic_restarts));
     }
-    if (heu_lpg_edge_threshold != 0.1)
+    if (heu_lpg_edge_threshold != 0.1) {
         nondefault_settings.push_back("heu_lpg_edge_threshold=" +
                                       std::to_string(heu_lpg_edge_threshold));
-    if (heu_lpg_node_threshold != 0.5)
+    }
+    if (heu_lpg_node_threshold != 0.5) {
         nondefault_settings.push_back("heu_lpg_node_threshold=" +
                                       std::to_string(heu_lpg_node_threshold));
-    if (heu_lpg_lp_threshold != 0.1)
+    }
+    if (heu_lpg_lp_threshold != 0.1) {
         nondefault_settings.push_back("heu_lpg_lp_threshold=" +
                                       std::to_string(heu_lpg_lp_threshold));
-    if (heu_lpg_seed_threshold != 0.3)
+    }
+    if (heu_lpg_seed_threshold != 0.3) {
         nondefault_settings.push_back("heu_lpg_seed_threshold=" +
                                       std::to_string(heu_lpg_seed_threshold));
-    if (!heu_highs_submip_sec)
-        nondefault_settings.push_back("heu_highs_submip_sec=off");
-    if (spi_max_dp_size != 15)
+    }
+    if (!heu_highs_submip_sec) {
+        nondefault_settings.emplace_back("heu_highs_submip_sec=off");
+    }
+    if (spi_max_dp_size != 15) {
         nondefault_settings.push_back("spi_max_dp_size=" + std::to_string(spi_max_dp_size));
-    if (spi_max_seeds != 50)
+    }
+    if (spi_max_seeds != 50) {
         nondefault_settings.push_back("spi_max_seeds=" + std::to_string(spi_max_seeds));
-    if (spi_max_grow_candidates != 40)
+    }
+    if (spi_max_grow_candidates != 40) {
         nondefault_settings.push_back("spi_max_grow_candidates=" +
                                       std::to_string(spi_max_grow_candidates));
-    if (branch_hyper != "off")
+    }
+    if (branch_hyper != "off") {
         nondefault_settings.push_back("branch_hyper=" + branch_hyper);
+    }
     if (preproc_fast_restarts != 12) {
         nondefault_settings.push_back("preproc_fast_restarts=" +
                                       std::to_string(preproc_fast_restarts));
@@ -810,7 +696,7 @@ SolveResult Model::solve(const SolverOptions& options) {
     if (cutoff < std::numeric_limits<double>::infinity()) {
         nondefault_settings.push_back("cutoff=" + std::to_string(cutoff));
     }
-    if (heu_lpg_budget_ms != 20.0) {
+    if (heu_lpg_budget_ms != 0.0) {
         nondefault_settings.push_back("heu_lpg_budget_ms=" + std::to_string(heu_lpg_budget_ms));
     }
     if (separation_tol != sep::kDefaultFracTol) {
@@ -837,49 +723,33 @@ SolveResult Model::solve(const SolverOptions& options) {
                                           std::to_string(rc_settings.periodic_interval));
         }
         if (rc_settings.fix_to_one) {
-            nondefault_settings.push_back("rc_fixing_to_one=on");
+            nondefault_settings.emplace_back("rc_fixing_to_one=on");
         }
     }
-    if (!enable_sec)
-        nondefault_settings.push_back("enable_sec=off");
-    if (!enable_rci)
-        nondefault_settings.push_back("enable_rci=off");
-    if (!enable_multistar)
-        nondefault_settings.push_back("enable_multistar=off");
-    if (enable_comb)
-        nondefault_settings.push_back("enable_comb=on");
-    if (enable_spi)
-        nondefault_settings.push_back("enable_spi=on");
-    if (enable_rglm)
-        nondefault_settings.push_back("enable_rglm=on");
-    if (max_cuts_sec != -1)
+    cut_flags.append_nondefault(nondefault_settings);
+    if (capacity_cut_rows != "all") {
+        nondefault_settings.push_back("capacity_cut_rows=" + capacity_cut_rows);
+    }
+    if (max_cuts_sec != -1) {
         nondefault_settings.push_back("max_cuts_sec=" + std::to_string(max_cuts_sec));
-    if (max_cuts_rci != -1)
+    }
+    if (max_cuts_rci != -1) {
         nondefault_settings.push_back("max_cuts_rci=" + std::to_string(max_cuts_rci));
-    if (max_cuts_multistar != -1)
+    }
+    if (max_cuts_multistar != -1) {
         nondefault_settings.push_back("max_cuts_multistar=" + std::to_string(max_cuts_multistar));
-    if (max_cuts_comb != -1)
+    }
+    if (max_cuts_comb != -1) {
         nondefault_settings.push_back("max_cuts_comb=" + std::to_string(max_cuts_comb));
-    if (max_cuts_rglm != -1)
+    }
+    if (max_cuts_rglm != -1) {
         nondefault_settings.push_back("max_cuts_rglm=" + std::to_string(max_cuts_rglm));
-    if (max_cuts_spi != -1)
+    }
+    if (max_cuts_spi != -1) {
         nondefault_settings.push_back("max_cuts_spi=" + std::to_string(max_cuts_spi));
-    if (branch_hyper != "off") {
-        if (hyper_sb_max_depth != 0)
-            nondefault_settings.push_back("branch_hyper_sb_max_depth=" +
-                                          std::to_string(hyper_sb_max_depth));
-        if (hyper_sb_iter_limit != 100)
-            nondefault_settings.push_back("branch_hyper_sb_iter_limit=" +
-                                          std::to_string(hyper_sb_iter_limit));
-        if (hyper_sb_min_reliable != 4)
-            nondefault_settings.push_back("branch_hyper_sb_min_reliable=" +
-                                          std::to_string(hyper_sb_min_reliable));
-        if (hyper_sb_max_candidates != 3)
-            nondefault_settings.push_back("branch_hyper_sb_max_candidates=" +
-                                          std::to_string(hyper_sb_max_candidates));
     }
     for (const auto& [k, v] : accepted_highs_options) {
-        nondefault_settings.push_back(k + "=" + v);
+        nondefault_settings.push_back(std::string(k).append("=").append(v));
     }
 
     const int32_t source = problem_.source();
@@ -933,7 +803,10 @@ SolveResult Model::solve(const SolverOptions& options) {
     // double-subtracted)
     double correction = problem_.is_tour() ? problem_.profit(source) : 0.0;
 
-    std::vector<double> fwd_bounds, bwd_bounds;
+    std::vector<double> fwd_bounds;
+    std::vector<double> bwd_bounds;
+    // Per-edge elimination bounds (edge_lower_bounds), from stage 1's labelings.
+    std::vector<double> edge_lb;
     std::vector<double> all_pairs;
     heuristic::HeuristicResult warm_start{{}, std::numeric_limits<double>::infinity()};
     double warm_start_ub = std::numeric_limits<double>::infinity();
@@ -952,21 +825,43 @@ SolveResult Model::solve(const SolverOptions& options) {
         if (labeling_elim_bounds) {
             logger_.log("Lower bounds calculation:");
             logger_.log("  capacity-aware labeling (source={}, target={})", source, target);
+            preprocess::LabelingStats fwd_stats;
+            preprocess::LabelingStats bwd_stats;
+            preprocess::LabelFronts fwd_fronts;
+            preprocess::LabelFronts bwd_fronts;
             if (source != target) {
                 std::jthread t_fwd([&] {
-                    fwd_bounds =
-                        preprocess::labeling_from(problem_, source, labeling_max_queue_pops);
+                    fwd_bounds = preprocess::labeling_from(
+                        problem_, source, labeling_max_queue_pops, label_rows, -1, &fwd_stats,
+                        labeling_deadline, labeling_2cycle, join_by_load ? &fwd_fronts : nullptr);
                 });
-                bwd_bounds = preprocess::labeling_from(problem_, target, labeling_max_queue_pops);
+                bwd_bounds = preprocess::labeling_from(
+                    problem_, target, labeling_max_queue_pops, label_rows, -1, &bwd_stats,
+                    labeling_deadline, labeling_2cycle, join_by_load ? &bwd_fronts : nullptr);
             } else {
-                fwd_bounds = preprocess::labeling_from(problem_, source, labeling_max_queue_pops);
+                fwd_bounds = preprocess::labeling_from(
+                    problem_, source, labeling_max_queue_pops, label_rows, -1, &fwd_stats,
+                    labeling_deadline, labeling_2cycle, join_by_load ? &fwd_fronts : nullptr);
                 bwd_bounds = fwd_bounds;
             }
+            if (label_rows == preprocess::LabelRows::kVector) {
+                logger_.log("  vector labels: fwd={} bwd={}", fwd_stats.labels,
+                            source != target ? bwd_stats.labels : fwd_stats.labels);
+            }
+            const bool timed_out = fwd_stats.timed_out || bwd_stats.timed_out;
             if (fwd_bounds.empty() || bwd_bounds.empty()) {
-                logger_.log(
-                    "  labeling budget exhausted ({} pops) — disabling "
-                    "bounds-dependent features",
-                    labeling_max_queue_pops);
+                // An empty side ran row 0 alone, so its own flag says why it
+                // stopped; the other side's may be a later row's.
+                if ((fwd_bounds.empty() && fwd_stats.timed_out) ||
+                    (bwd_bounds.empty() && bwd_stats.timed_out)) {
+                    logger_.log(
+                        "  labeling stopped at time_limit — disabling bounds-dependent features");
+                } else {
+                    logger_.log(
+                        "  labeling budget exhausted ({} pops) — disabling "
+                        "bounds-dependent features",
+                        labeling_max_queue_pops);
+                }
                 fwd_bounds.clear();
                 bwd_bounds.clear();
                 labeling_elim_bounds = false;
@@ -976,6 +871,15 @@ SolveResult Model::solve(const SolverOptions& options) {
                 all_pairs_bounds = false;
                 rc_settings.strategy = RCFixingStrategy::off;
             } else {
+                if (timed_out) {
+                    logger_.log(
+                        "  later rows' labeling stopped at time_limit — their bounds "
+                        "dropped");
+                }
+                // The fronts are filled only under join_by_load; empty ones join nothing.
+                edge_lb = preprocess::edge_lower_bounds(
+                    problem_, fwd_bounds, bwd_bounds, correction, &fwd_fronts,
+                    source != target ? &bwd_fronts : &fwd_fronts, labeling_deadline);
                 logger_.log(
                     "  fwd_reachable={}/{}  bwd_reachable={}/{}  fwd[target]={}  "
                     "time={:.3f}s",
@@ -1025,10 +929,8 @@ SolveResult Model::solve(const SolverOptions& options) {
 
         logger_.log("Preprocess:");
         Timer stage3_timer;
-        if (edge_elimination && std::isfinite(construction_ub) && !fwd_bounds.empty() &&
-            !bwd_bounds.empty()) {
-            auto eliminated = preprocess::edge_elimination(problem_, fwd_bounds, bwd_bounds,
-                                                           construction_ub, correction);
+        if (edge_elimination && std::isfinite(construction_ub) && !edge_lb.empty()) {
+            auto eliminated = preprocess::edge_elimination(problem_, edge_lb, construction_ub);
             stage3_elim_edges =
                 static_cast<int32_t>(std::count(eliminated.begin(), eliminated.end(), true));
             stage3_elim_ratio =
@@ -1055,16 +957,34 @@ SolveResult Model::solve(const SolverOptions& options) {
             logger_.log("Lower bounds all pairs calculation:");
             Timer all_pairs_timer;
             {
-                constexpr double inf = std::numeric_limits<double>::infinity();
-                all_pairs.assign(static_cast<size_t>(n) * n, inf);
+                constexpr double kInf = std::numeric_limits<double>::infinity();
+                all_pairs.assign(static_cast<size_t>(n) * n, kInf);
+                // An empty row (row 0 has a zero-demand negative cycle) would
+                // leave kInf, "unreachable", for its source: drop all pairs.
+                // Row 0 runs unbounded, as the root labeling showed it ends;
+                // rows k >= 1 keep the root's budget, since the root run skips
+                // a row that exhausts it and so proves nothing about it. Each
+                // labeling stops at the deadline (#143), giving an empty row.
+                std::atomic<bool> any_empty = false;
                 parallel::parallel_for(
                     0, n,
                     [&](int s) {
-                        auto row = preprocess::forward_labeling(problem_, s);
-                        std::copy(row.begin(), row.end(),
-                                  all_pairs.begin() + static_cast<ptrdiff_t>(s) * n);
+                        if (any_empty) {
+                            return;  // all pairs is dropped anyway
+                        }
+                        auto row = preprocess::labeling_from(problem_, s, 0, label_rows,
+                                                             labeling_max_queue_pops, nullptr,
+                                                             labeling_deadline, labeling_2cycle);
+                        if (row.empty()) {
+                            any_empty = true;
+                            return;
+                        }
+                        std::ranges::copy(row, all_pairs.begin() + static_cast<ptrdiff_t>(s) * n);
                     },
                     preproc_thread_limit);
+                if (any_empty) {
+                    all_pairs.clear();
+                }
             }
             if (!all_pairs.empty()) {
                 const int64_t all_pairs_total = static_cast<int64_t>(n) * static_cast<int64_t>(n);
@@ -1079,6 +999,9 @@ SolveResult Model::solve(const SolverOptions& options) {
                     bwd_bounds.assign(all_pairs.begin() + static_cast<ptrdiff_t>(target) * n,
                                       all_pairs.begin() + static_cast<ptrdiff_t>(target) * n + n);
                 }
+                // Stage 5 and the bridge then see the bound from these f and b too.
+                preprocess::raise_edge_lower_bounds(edge_lb, problem_, fwd_bounds, bwd_bounds,
+                                                    correction);
             } else {
                 logger_.log("  no bounds produced");
             }
@@ -1105,7 +1028,8 @@ SolveResult Model::solve(const SolverOptions& options) {
             };
             ls_stage4 = heuristic::run_local_search_from_pool(
                 problem_, construction_pool, requested_starts, heu_ws_ls_max_iter,
-                preproc_thread_limit, stage3_edge_active, &progress_opts, progress_cb, true);
+                preproc_thread_limit, stage3_edge_active, &progress_opts, progress_cb, true,
+                labeling_deadline);
         } else {
             logger_.log("  skipped (heu_ws=false or candidates=0)  time={:.3f}s",
                         stage4_timer.elapsed_seconds());
@@ -1127,9 +1051,8 @@ SolveResult Model::solve(const SolverOptions& options) {
         logger_.log("Preprocess restart:");
         Timer stage5_timer;
         if (edge_elimination && std::isfinite(warm_start_ub) &&
-            warm_start_ub < construction_ub - 1e-9 && !fwd_bounds.empty() && !bwd_bounds.empty()) {
-            auto eliminated = preprocess::edge_elimination(problem_, fwd_bounds, bwd_bounds,
-                                                           warm_start_ub, correction);
+            warm_start_ub < construction_ub - 1e-9 && !edge_lb.empty()) {
+            auto eliminated = preprocess::edge_elimination(problem_, edge_lb, warm_start_ub);
             stage5_elim_edges =
                 static_cast<int32_t>(std::count(eliminated.begin(), eliminated.end(), true));
             stage5_elim_ratio =
@@ -1151,46 +1074,69 @@ SolveResult Model::solve(const SolverOptions& options) {
     std::vector<int8_t> fixed_y(static_cast<size_t>(n), static_cast<int8_t>(-1));
     HiGHSBridge bridge(problem_, highs, logger_, separation_tol);
     bridge.set_separation_interval(separation_interval);
+    bridge.set_threads(preproc_thread_limit);
     bridge.set_max_cuts_per_round(max_cuts_per_round);
     bridge.set_submip_separation(heu_highs_submip_sec);
+    bridge.set_root_separation_limits(root_limits.rounds, root_limits.stall);
     bridge.set_upper_bound(warm_start_ub);
+    bridge.set_cutoff(cutoff);
     bridge.set_rc_fixing(rc_settings);
     bridge.set_labeling_max_queue_pops(labeling_max_queue_pops);
+    bridge.set_label_rows(label_rows);
+    bridge.set_labeling_deadline(labeling_deadline);
     bridge.set_edge_elimination(edge_elimination);
     bridge.set_edge_elimination_nodes(edge_elimination_nodes);
     bridge.set_heuristic_node_interval(heu_lpg_node_interval);
     bridge.set_heuristic_deterministic_restarts(heu_lpg_deterministic_restarts);
     bridge.set_fixed_y(fixed_y);
-    if (max_cuts_sec >= 0)
+    if (max_cuts_sec >= 0) {
         bridge.set_separator_max_cuts("SEC", max_cuts_sec);
-    if (max_cuts_rci >= 0)
+    }
+    if (max_cuts_rci >= 0) {
         bridge.set_separator_max_cuts("RCI", max_cuts_rci);
-    if (max_cuts_multistar >= 0)
+    }
+    if (max_cuts_multistar >= 0) {
         bridge.set_separator_max_cuts("Multistar", max_cuts_multistar);
-    if (max_cuts_comb >= 0)
+    }
+    if (max_cuts_comb >= 0) {
         bridge.set_separator_max_cuts("Comb", max_cuts_comb);
-    if (max_cuts_rglm >= 0)
+    }
+    if (max_cuts_rglm >= 0) {
         bridge.set_separator_max_cuts("RGLM", max_cuts_rglm);
-    if (max_cuts_spi >= 0)
+    }
+    if (max_cuts_spi >= 0) {
         bridge.set_separator_max_cuts("SPI", max_cuts_spi);
+    }
 
     bridge.set_labeling_bounds(std::move(fwd_bounds), std::move(bwd_bounds), correction);
+    bridge.set_edge_lower_bounds(std::move(edge_lb));
     if (all_pairs_bounds) {
         bridge.set_all_pairs_bounds(std::move(all_pairs));
     }
 
     // Add separators (same default families for tour and s-t path).
-    if (enable_sec)
+    if (cut_flags.enable_sec) {
         bridge.add_separator(std::make_unique<sep::SECSeparator>());
-    if (enable_rci)
-        bridge.add_separator(std::make_unique<sep::RCISeparator>());
-    if (enable_multistar)
-        bridge.add_separator(std::make_unique<sep::MultistarSeparator>());
-    if (enable_rglm)
-        bridge.add_separator(std::make_unique<sep::RGLMSeparator>());
-    if (enable_comb)
+    }
+    if (cut_flags.enable_rci) {
+        bridge.add_separator(std::make_unique<sep::RCISeparator>(
+            sep::parse_capacity_rows(capacity_cut_rows), cut_flags.capacity_cut_surrogate));
+    }
+    if (cut_flags.enable_multistar) {
+        bridge.add_separator(std::make_unique<sep::MultistarSeparator>(
+            sep::parse_capacity_rows(capacity_cut_rows), cut_flags.multistar_largest_side));
+    }
+    if (cut_flags.enable_rglm) {
+        bridge.add_separator(std::make_unique<sep::RGLMSeparator>(
+            sep::parse_capacity_rows(capacity_cut_rows), cut_flags.capacity_cut_surrogate));
+    }
+    if (cut_flags.enable_xcover) {
+        bridge.add_separator(std::make_unique<sep::XCoverSeparator>());
+    }
+    if (cut_flags.enable_comb) {
         bridge.add_separator(std::make_unique<sep::CombSeparator>());
-    if (all_pairs_bounds && enable_spi) {
+    }
+    if (all_pairs_bounds && cut_flags.enable_spi) {
         auto spi = std::make_unique<sep::SPISeparator>();
         spi->set_max_dp_size(spi_max_dp_size);
         spi->set_max_seeds(spi_max_seeds);
@@ -1198,11 +1144,19 @@ SolveResult Model::solve(const SolverOptions& options) {
         bridge.add_separator(std::move(spi));
     }
 
+    // Hyperplane branching through auxiliary integer columns, which HiGHS
+    // branches on as on any column (#137).
+    if (branch_hyper != "off") {
+        const detail::HyperplaneCandidates hyperplanes(problem_, bridge.y_offset(), branch_hyper);
+        for (int32_t k : hyperplanes.skipped_rows()) {
+            logger_.log(
+                "Warning: capacity row {} has non-integer demands, so branch_hyper={} adds no "
+                "demand or cluster hyperplanes for it",
+                k, branch_hyper);
+        }
+        bridge.set_hyperplanes(hyperplanes.columns());
+    }
     bridge.build_formulation();
-
-    configure_hyperplane_branching(problem_, bridge, logger_, branch_hyper, hyper_sb_max_depth,
-                                   hyper_sb_iter_limit, hyper_sb_min_reliable,
-                                   hyper_sb_max_candidates);
 
     bridge.install_separators();
     bridge.set_bounds_propagation(bounds_propagation);
@@ -1216,43 +1170,72 @@ SolveResult Model::solve(const SolverOptions& options) {
     bridge.set_heu_lpg_seed_threshold(heu_lpg_seed_threshold);
     bridge.install_heuristic_callback();
 
-    if (heu_ws && has_feasible_heuristic(warm_start)) {
+    // Only a tour at or below the cutoff is accepted (#196), and HiGHS takes a
+    // setSolution() start above it as its incumbent, so such a warm start goes
+    // nowhere: the answer must not depend on heu_lpg's route for it.
+    const bool warm_start_known = heu_ws && has_feasible_heuristic(warm_start);
+    if (warm_start_known && !bridge.within_cutoff(warm_start.objective)) {
+        logger_.log(
+            "Warning: the best heuristic tour ({}) is above the cutoff ({}); only tours at or "
+            "below the cutoff are accepted",
+            warm_start.objective, cutoff);
+    }
+    if (warm_start_known && bridge.within_cutoff(warm_start.objective)) {
         std::vector<double> start_values = std::move(warm_start.col_values);
-        HighsInt num_cols = highs.getNumCol();
-        while (static_cast<HighsInt>(start_values.size()) < num_cols)
-            start_values.push_back(0.0);
-        if (heu_lpg) {
-            // When the LP-guided heuristic is active it injects solutions through
-            // kCallbackMipUserSolution. Combining that with HiGHS setSolution()
-            // corrupts the 1.15 search (wrong proven optima), so route the
-            // warm-start through the same callback instead of setSolution().
-            bridge.set_warm_start_solution(std::move(start_values));
-        } else {
+        bridge.complete_solution(start_values);  // z = a . y on the hyperplane columns
+        // When the LP-guided heuristic is active it injects solutions through
+        // kCallbackMipUserSolution. Combining that with HiGHS setSolution()
+        // corrupts the 1.15 search (wrong proven optima), so then the bridge
+        // routes the warm-start through the same callback instead, and only
+        // without it does the warm start go to setSolution().
+        if (!heu_lpg) {
             HighsSolution start;
             start.value_valid = true;
-            start.col_value = std::move(start_values);
+            start.col_value = start_values;
             highs.setSolution(start);
         }
+        // The bridge keeps it either way, to report it should HiGHS stop
+        // before taking it as its incumbent (#195).
+        bridge.set_warm_start_solution(std::move(start_values));
     }
 
     const double pre_highs_seconds = timer.elapsed_seconds();
     // Adjust time_limit to account for preprocessing time already spent.
     if (user_time_limit > 0.0) {
         double remaining = user_time_limit - pre_highs_seconds;
-        if (remaining < 0.1)
-            remaining = 0.1;  // give HiGHS at least 0.1s
+        remaining = std::max(remaining, 0.1);  // give HiGHS at least 0.1s
         highs.setOptionValue("time_limit", remaining);
     }
     logger_.log("HiGHS start offset (preprocessing): {:.3f}s", pre_highs_seconds);
-    highs.run();
+    // HiGHS keeps one task scheduler per calling thread, sized by the first
+    // run on it, and a later run asking for another `threads` value fails
+    // (#141). Solves on one thread run one after another, so dropping the
+    // scheduler here is safe: run() builds a fresh one with this solve's count.
+    Highs::resetThreadScheduler(true);
+    const HighsStatus run_status = highs.run();
     const double total_elapsed_seconds = timer.elapsed_seconds();
     logger_.log("Total elapsed (preprocessing + HiGHS): {:.3f}s", total_elapsed_seconds);
 
     // Clear static callbacks/state to avoid leaking between solves
     HighsUserSeparator::clearCallback();
 
+    // On a kError return HiGHS invalidates its info and solution (in
+    // Highs::returnFromOptimizeModel, kMemoryLimit included), so there is no
+    // incumbent to extract, and extract_result would read the kNotset an early
+    // failure leaves as an interrupted run and index an empty col_value.
+    if (run_status == HighsStatus::kError) {
+        // HiGHS logs the cause itself.
+        logger_.log("Error: HiGHS run failed");
+        SolveResult failed;
+        failed.status = SolveResult::Status::Error;
+        failed.time_seconds = total_elapsed_seconds;
+        failed.hyperplane_columns = bridge.num_hyperplane_columns();
+        return failed;
+    }
+
     auto result = bridge.extract_result();
     result.time_seconds = total_elapsed_seconds;
+    result.hyperplane_columns = bridge.num_hyperplane_columns();
 
     return result;
 }

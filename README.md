@@ -1,18 +1,31 @@
-# cptp — Capacitated Profitable Tour Problem Solver
+# cptp
 
-[![CI](https://github.com/spoorendonk/cptp/actions/workflows/ci.yml/badge.svg)](https://github.com/spoorendonk/cptp/actions/workflows/ci.yml)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-![C++23](https://img.shields.io/badge/C%2B%2B-23-blue.svg)
+<!-- docs:start -->
+
+*Capacitated profitable tour problem*
+
+[![Docs](https://img.shields.io/badge/docs-spoorendonk.dk%2Fcptp-0f766e.svg)](https://spoorendonk.dk/cptp/)
 [![arXiv](https://img.shields.io/badge/arXiv-2607.04497-b31b1b.svg)](https://arxiv.org/abs/2607.04497)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.20844234.svg)](https://doi.org/10.5281/zenodo.20844234)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/spoorendonk/cptp/blob/main/LICENSE)
 
-Branch-and-cut solver for the Capacitated Profitable Tour Problem (CPTP) following [Jepsen et al. (2014)](https://doi.org/10.1016/j.disopt.2014.08.001). Also solves open s–t path variants.
+cptp solves the Capacitated Profitable Tour Problem, its s–t path variant and
+instances with several capacity rows by branch-and-cut on [HiGHS](https://highs.dev),
+following [Jepsen et al. (2014)](https://doi.org/10.1016/j.disopt.2014.08.001).
+It is a C++ library with a command-line solver and Python bindings, and
+accompanies the preprint [arXiv:2607.04497](https://arxiv.org/abs/2607.04497).
 
-The implementation and the component study accompanying: S. Spoorendonk, [An open, reproducible branch-and-cut for the capacitated profitable tour problem: a component study](https://arxiv.org/abs/2607.04497), arXiv:2607.04497, 2026.
+<!-- figure:start -->
+<p align="center"><picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/figures/tour-dark.svg">
+  <img src="docs/figures/tour-light.svg" alt="Customers around a depot, sized by profit; the optimal tour visits a group of them to one side." width="420">
+</picture><br>
+<em>The optimal tour of E-n76-k7_a: of 75 customers, it visits the 11 worth their travel cost within the capacity.</em></p>
+<!-- figure:end -->
 
-## Mathematical Model (Tour)
+## Problem
 
-The tour variant uses `source = target = depot (0)`. The solver minimizes travel cost minus collected profits. `y_i` indicates whether node `i` is visited, and `x_e` indicates edge usage. Depot-incident edges are allowed to take value `2` to permit 2-node tours.
+Choose which customers to visit, and in what order, to minimise travel cost minus collected profit within the vehicle's capacity; the tour starts and ends at depot 0.
 
 $$
 \begin{aligned}
@@ -20,7 +33,7 @@ $$
 \text{s.t.} \quad
 & \sum_{e \in \delta(i)} x_e = 2 y_i && \forall i \in V \\
 & y_0 = 1 \\
-& \sum_{i \in V} d_i y_i \le Q \\
+& \sum_{i \in V} d^k_i y_i \le Q_k && k = 1, \dots, m \\
 & \sum_{e \in \delta(S)} x_e \ge 2 y_i && \forall S \subset V \setminus \{0\}, \ \forall i \in S \\
 & x_e \in \{0,1\} && \forall e \in E \setminus \delta(0) \\
 & x_e \in \{0,1,2\} && \forall e \in \delta(0) \\
@@ -28,108 +41,86 @@ $$
 \end{aligned}
 $$
 
-Here, `c_e` is edge cost, `p_i` node profit, `d_i` node demand, `Q` vehicle capacity, and `\delta(.)` denotes incident edges/cut boundary edges. Connectivity (subtour elimination) inequalities are enforced via dynamic cut separation in branch-and-cut.
+- `x_e`: edge `e` used (a depot edge twice: out to one customer and back); `y_i`: node `i` visited.
+- `c_e`: edge cost; `p_i`: node profit; `d^k_i`: demand of `i` on capacity row `k`; `Q_k`: its capacity; `δ(S)`: the edges with one end in `S`.
+- The classical CPTP has m = 1. The s–t path variant gives source and target degree 1 and uses no edge twice.
 
-## Capabilities
+## Method
 
-- **MIP backend**: [HiGHS](https://highs.dev) with custom callbacks for user cut separation, domain propagation, and hyperplane branching during branch-and-bound.
-- **Cut separation**: SEC (Gomory-Hu), RCI, Multistar/GLM, RGLM, Comb, SPI (shortest-path inequalities — node-incompatibility cuts derived from all-pairs shortest-path bounds and a Held-Karp bound). SPI is a variant of the node-precedence / conflict-graph inequalities of García (2009), with roots in the shortest-path-bound preprocessing of Aneja et al. (1983); the Held-Karp bound is the only cptp-specific element.
-- **Preprocessing / bounds**: Capacity-aware labeling with forward/backward bounds, optional all-pairs bounds, and bound-based edge/node elimination against the current upper bound.
-- **Domain propagation**: sweep fixing (remove edges/nodes inconsistent with bound + UB checks), chain fixing (propagate implications from newly fixed edges), and Lagrangian reduced-cost fixing from LP reduced costs and bound checks.
-- **Primal heuristics**: construction with 2-3 node seed routes, ILS neighborhoods (2-opt, relocate, swap, drop-add), and LP-guided in-tree ILS hooks on reduced graphs (threshold/RINS/neighborhood modes).
-- **Branching**: hyperplane branching supports pairs (Ryan-Foster-style customer pairs), clusters (small demand-seeded customer groups), demand (weighted sum of selected demands), and cardinality (number of selected customers).
+1. **Formulation.** The model above goes to HiGHS without its connectivity constraints, which are separated as cuts.
+2. **Cuts** in HiGHS's callbacks, as in Jepsen et al.: subtour elimination (Gomory–Hu trees), comb, and per capacity row rounded capacity, multistar/GLM and rounded GLM.
+   Also shortest-path inequalities after García (2009), with our own Held–Karp bound. Comb, rounded GLM and shortest-path inequalities are off by default.
+3. **Bounds.** A capacity-aware labeling bounds paths from the source and to the target; edges and nodes that cannot beat the incumbent are eliminated.
+4. **Propagation** in the tree: sweep, chain and reduced-cost fixing.
+5. **Primal heuristics**: construction and iterated local search before the solve, and an LP-guided search on reduced graphs in the tree.
+6. **Hyperplane branching** (optional): integer columns z = a·y that HiGHS branches on.
 
-## Build
+Details, and the capacity rows each step uses: [Method](docs/method.md).
+
+## Results
+
+<!-- results:start -->
+| m | Branch-and-cut, 1 thread | Branch-and-cut, 8 threads | PathWyse `PWDefault` | PathWyse `PWBucket` |
+|---|---|---|---|---|
+| 1 | 9, 27.0 s | 9, 17.0 s | 9, 4.4 s | 9, 3.0 s |
+| 2 | 9, 25.9 s | 10, 18.4 s | 9, 8.6 s | 10, 6.4 s |
+| 5 | 9, 28.4 s | 10, 20.8 s | 9, 18.0 s | 8, 29.1 s |
+| 10 | 9, 28.7 s | 9, 20.3 s | 7, 38.6 s | 5, 56.5 s |
+<!-- results:end -->
+
+- **Setup:** instances solved of 10 (SPPRCLIB and Roberti Set 3 bases with m capacity rows) within 600 s, and the shifted geometric mean time (shift 1 s); AMD Ryzen 9 3950X; the labeling solver PathWyse 1.1.0 on two threads.
+- **Claim:** the branch-and-cut's time hardly moves with m; labeling, faster at m = 1 and 2, slows down with each row and is behind at m = 10.
+- **Caveat:** v0.1.0, v0.2.0 and the preprint's first version may report a suboptimal tour or s–t path as optimal ([known issues](docs/results.md#known-issues)).
+
+## Usage
 
 ```bash
-apt install libtbb-dev
-cmake -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build -j$(nproc)
+pip install git+https://github.com/spoorendonk/cptp    # Python package and cptp command
 ```
 
-## Run
+### Command line
 
-```bash
-./build/cptp-solve <instance> [--source <node>] [--target <node>] [--<option> <value> ...]
+In a clone, with `./build/cptp-solve` built as in the [quick reference](docs/quickref.md):
 
-# Examples
-./build/cptp-solve tests/data/tiny4.txt --time_limit 30 --output_flag false
-./build/cptp-solve tests/data/tiny4.txt --source 0 --target 3
+```console
+$ ./build/cptp-solve tests/data/tiny4.txt --time_limit 30 --output_flag false
+Instance: tiny4 (4 nodes, 6 edges, tour from depot 0)
+
+Tour: 0 -> 1 -> 2 -> 0
+Objective: -11  Bound: -11  Gap: 0%  Time: <seconds>s  Nodes: 1
+...
+$ ./build/cptp-solve tests/data/tiny4.txt --source 0 --target 3 --output_flag false
+...
+Path: 0 -> 1 -> 3
+Objective: -13  Bound: -13  Gap: 0%  Time: <seconds>s  Nodes: 1
 ```
 
-## Python
+`--source` and `--target` turn a tour into an s–t path.
 
-The Python package requires the C++ build dependencies (CMake, a C++23 compiler, libtbb-dev).
-
-```bash
-pip install .
-```
+### Python
 
 ```python
+import numpy as np
 import cptp
 
-# Load and solve an instance file
-prob = cptp.load("instance.txt")
-model = cptp.Model()
-model.set_problem(prob)
-result = model.solve([("time_limit", "60")])
-
-# Or build from arrays
-result = cptp.solve(
-    num_nodes=4, edges=edges, edge_costs=costs,
-    profits=profits, demands=demands, capacity=10.0,
-)
+# 4 nodes, depot 0, undirected edges
+edges = np.array([[0, 1], [0, 2], [0, 3], [1, 2], [1, 3], [2, 3]])
+costs = np.array([10.0, 8.0, 12.0, 6.0, 7.0, 5.0])
+profits = np.array([0.0, 20.0, 15.0, 10.0])
+demands = np.array([0.0, 3.0, 4.0, 2.0])
+result = cptp.solve(4, edges, costs, profits, demands, capacity=7.0)
+print(result.objective, result.tour.tolist())  # -11.0 [0, 1, 2, 0]
 ```
 
-## Instance Formats
-
-- **Numeric (.txt)**: native format — nodes (id, profit, demand), directed arcs (tail, head, cost), capacity, optional source/target
-- **TSPLIB (.vrp)**: standard CVRP format with CAPACITY, DEMAND_SECTION, etc.
-- **SPPCC (.sppcc)**: SPPRCLIB column-generation subproblem format
-
-## Benchmarks
-
-Proven optimal within a 3600 s limit per instance (HiGHS v1.15.0), as reported in the paper ([arXiv:2607.04497](https://arxiv.org/abs/2607.04497)):
-
-| Set | Instances | Solved | Rate |
-|---|--:|--:|--:|
-| SPPRCLIB (45–262 nodes) | 45 | 45 | 100% |
-| Roberti Set 3 (45–200 nodes) | 31 | 24 | 77% |
-
-Per-instance results are in `benchmarks/cptp.csv`; see `benchmarks/` for reproduction scripts.
-
-**Per-component ablation.** `benchmarks/run_ablation.sh` re-runs the solver over the benchmark sets under several cut/fixing configurations (SEC-only, capacity cuts, Comb/RGLM, reduced-cost fixing on/off, SPI on/off) and writes one row per (config, instance) to `benchmarks/ablation.csv`.
-
-## Tests
-
-Tests use multiple threads by default (parallel separation is exercised).
-
-```bash
-# C++ tests (Catch2-discovered; runs cptp_tests + cptp_tests_extra)
-ctest --test-dir build --output-on-failure
-
-# Optional direct test binaries
-./build/cptp_tests
-./build/cptp_tests_extra
-
-# Python tests
-pytest tests/python/test_solver.py
-```
+More: [quick reference](docs/quickref.md) (builds, instance formats), [options](docs/options.md), [C++ reference](docs/cpp.md); working on cptp: [DEVELOPMENT.md](https://github.com/spoorendonk/cptp/blob/main/DEVELOPMENT.md).
 
 ## Citing
 
-Cite the paper for the result and the archived release for the code.
-[`CITATION.cff`](CITATION.cff) carries both in machine-readable form — GitHub's
-"Cite this repository" button reads it.
-
-The paper is **arXiv:2607.04497**, <https://arxiv.org/abs/2607.04497> — a
-component study of this solver: which cuts, bounds, propagation and branching
-rules actually carry the branch-and-cut, measured by ablation.
+Cite the paper for the method and the archived release for the code:
 
 ```bibtex
 @misc{spoorendonk2026cptp,
-  title        = {An open, reproducible branch-and-cut for the capacitated
-                  profitable tour problem: a component study},
+  title        = {An open, reproducible branch-and-cut for the capacitated profitable tour problem: a component study},
   author       = {Spoorendonk, Simon},
   year         = {2026},
   eprint       = {2607.04497},
@@ -137,30 +128,20 @@ rules actually carry the branch-and-cut, measured by ablation.
   primaryClass = {math.OC},
   url          = {https://arxiv.org/abs/2607.04497}
 }
-```
 
-The archived code is on Zenodo. **v0.2.0 is [10.5281/zenodo.21205088](https://doi.org/10.5281/zenodo.21205088)**; the
-concept DOI [10.5281/zenodo.20844234](https://doi.org/10.5281/zenodo.20844234) always resolves to the latest version.
-Cite the version DOI when reproducibility matters — it pins one tree and one set
-of benchmark results. The earlier v0.1.0 is
-[10.5281/zenodo.20844235](https://doi.org/10.5281/zenodo.20844235).
-
-```bibtex
 @software{spoorendonk2026cptpsoftware,
-  title     = {cptp: a C++23 branch-and-cut solver for the Capacitated
-               Profitable Tour Problem},
+  title     = {cptp: a branch-and-cut solver for the Capacitated Profitable Tour Problem},
   author    = {Spoorendonk, Simon},
   year      = {2026},
-  version   = {0.2.0},
-  doi       = {10.5281/zenodo.21205088},
-  url       = {https://doi.org/10.5281/zenodo.21205088}
+  version   = {0.3.0},
+  doi       = {10.5281/zenodo.20844234},
+  url       = {https://doi.org/10.5281/zenodo.20844234}
 }
 ```
 
-Cite a tag or a DOI, never `main`: the benchmark tables move with the code.
+- The concept DOI resolves to the latest release; its Zenodo page lists each version's own DOI.
+- GitHub's *Cite this repository* reads [`CITATION.cff`](https://github.com/spoorendonk/cptp/blob/main/CITATION.cff).
 
 ## License
 
-MIT License — Copyright (c) 2026 Simon Spoorendonk
-
-See [LICENSE](LICENSE) for the full text.
+MIT. See [LICENSE](https://github.com/spoorendonk/cptp/blob/main/LICENSE).

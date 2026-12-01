@@ -1,0 +1,50 @@
+# cptp#192 multi-capacity runs, PathWyse (2026-11-29, simon-workstation): 10 bases x m in {1,2,5,10},
+# PathWyse's timer is off (shipped pathwyse.set); compare_pathwyse.py stops a run still going at 610 s
+# and records it as TIMEOUT. Each run alone on the machine (one exclusive xk lock job at a time),
+# pinned to two physical cores (CPUs 0,1; SMT siblings idle). PathWyse runs two threads, its forward
+# and backward labeling (algo/default/parallel = 1, algo_parallel = 0). Not a benchmark.
+# note gives the 1-min load average at each run's start.
+# Bases: #147's ten, with M-n151-k12_a in place of M-n151-k12_b, whose row 1 is slack.
+# PathWyse 1.1.0 PWBucket: compare_pathwyse.py per instance, with the arguments run_pathwyse_reference.sh passes.
+# timestamp is each run's end (compare_pathwyse.py stamps its rows after solving).
+instance,set,algo,obj,time_s,status,timestamp,machine,pathwyse,note
+E-n101-k14_b,roberti,PWBucket,-0.002,0.900,Optimal,2026-11-29T09:59:30+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.6"
+E-n76-k10_a,roberti,PWBucket,-3.81,0.032,Optimal,2026-11-29T09:59:20+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+M-n151-k12_a,roberti,PWBucket,-5.799,0.869,Optimal,2026-11-29T09:59:31+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.6"
+P-n101-k4_a,roberti,PWBucket,-7.219,8.958,Optimal,2026-11-29T09:59:29+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+A-n54-k7-149,spprclib,PWBucket,-12492,0.040,Optimal,2026-11-29T09:48:56+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.3"
+B-n45-k6-54,spprclib,PWBucket,-74278,0.335,Optimal,2026-11-29T09:48:56+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.3"
+B-n57-k7-20,spprclib,PWBucket,,,TIMEOUT,2026-11-29T09:59:06+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.3"
+E-n101-k8-291,spprclib,PWBucket,-4266,0.332,Optimal,2026-11-29T09:59:08+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.7"
+M-n151-k12-15,spprclib,PWBucket,-79996,11.847,Optimal,2026-11-29T09:59:20+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.7"
+P-n76-k4-41,spprclib,PWBucket,-88276,0.945,Optimal,2026-11-29T09:59:07+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.7"
+E-n101-k14_b-m2,multicap/roberti/m2,PWBucket,-0.002,1.219,Optimal,2026-11-29T10:05:03+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+E-n76-k10_a-m2,multicap/roberti/m2,PWBucket,-3.605,0.080,Optimal,2026-11-29T10:04:05+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.4"
+M-n151-k12_a-m2,multicap/roberti/m2,PWBucket,-5.799,3.879,Optimal,2026-11-29T10:05:07+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+P-n101-k4_a-m2,multicap/roberti/m2,PWBucket,-6.169,56.396,Optimal,2026-11-29T10:05:01+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.4"
+A-n54-k7-149-m2,multicap/spprclib/m2,PWBucket,-11137,0.212,Optimal,2026-11-29T09:59:33+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.6"
+B-n45-k6-54-m2,multicap/spprclib/m2,PWBucket,-66127,1.709,Optimal,2026-11-29T09:59:32+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.6"
+B-n57-k7-20-m2,multicap/spprclib/m2,PWBucket,-559455,166.521,Optimal,2026-11-29T10:02:19+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.9"
+E-n101-k8-291-m2,multicap/spprclib/m2,PWBucket,-4266,1.221,Optimal,2026-11-29T10:02:26+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.9"
+M-n151-k12-15-m2,multicap/spprclib/m2,PWBucket,-77781,99.072,Optimal,2026-11-29T10:04:05+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.9"
+P-n76-k4-41-m2,multicap/spprclib/m2,PWBucket,-88276,4.747,Optimal,2026-11-29T10:02:24+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 3.0"
+E-n101-k14_b-m5,multicap/roberti/m5,PWBucket,-0.001,1.238,Optimal,2026-11-29T10:35:45+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.2"
+E-n76-k10_a-m5,multicap/roberti/m5,PWBucket,-2.771,0.361,Optimal,2026-11-29T10:29:41+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+M-n151-k12_a-m5,multicap/roberti/m5,PWBucket,-1.453,69.858,Optimal,2026-11-29T10:36:55+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.2"
+P-n101-k4_a-m5,multicap/roberti/m5,PWBucket,-5.12,362.793,Optimal,2026-11-29T10:35:44+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+A-n54-k7-149-m5,multicap/spprclib/m5,PWBucket,-5520,0.465,Optimal,2026-11-29T10:05:15+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.7"
+B-n45-k6-54-m5,multicap/spprclib/m5,PWBucket,-57686,7.316,Optimal,2026-11-29T10:05:14+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+B-n57-k7-20-m5,multicap/spprclib/m5,PWBucket,,,TIMEOUT,2026-11-29T10:15:25+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.7"
+E-n101-k8-291-m5,multicap/spprclib/m5,PWBucket,-1586,6.406,Optimal,2026-11-29T10:19:30+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.4"
+M-n151-k12-15-m5,multicap/spprclib/m5,PWBucket,,,TIMEOUT,2026-11-29T10:29:41+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.4"
+P-n76-k4-41-m5,multicap/spprclib/m5,PWBucket,-84020,238.828,Optimal,2026-11-29T10:19:24+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 3.0"
+E-n101-k14_b-m10,multicap/roberti/m10,PWBucket,0,1.447,Optimal,2026-11-29T11:18:48+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.8"
+E-n76-k10_a-m10,multicap/roberti/m10,PWBucket,-2.303,0.433,Optimal,2026-11-29T11:08:36+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.6"
+M-n151-k12_a-m10,multicap/roberti/m10,PWBucket,,,TIMEOUT,2026-11-29T11:28:58+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.8"
+P-n101-k4_a-m10,multicap/roberti/m10,PWBucket,,,TIMEOUT,2026-11-29T11:18:46+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.6"
+A-n54-k7-149-m10,multicap/spprclib/m10,PWBucket,-5520,0.398,Optimal,2026-11-29T10:37:45+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.4"
+B-n45-k6-54-m10,multicap/spprclib/m10,PWBucket,-49093,49.082,Optimal,2026-11-29T10:37:45+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.5"
+B-n57-k7-20-m10,multicap/spprclib/m10,PWBucket,,,TIMEOUT,2026-11-29T10:47:56+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.4"
+E-n101-k8-291-m10,multicap/spprclib/m10,PWBucket,-819,19.539,Optimal,2026-11-29T10:58:25+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.3"
+M-n151-k12-15-m10,multicap/spprclib/m10,PWBucket,,,TIMEOUT,2026-11-29T11:08:36+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.4"
+P-n76-k4-41-m10,multicap/spprclib/m10,PWBucket,,,TIMEOUT,2026-11-29T10:58:06+01:00,AMD Ryzen 9 3950X 16-Core Processor 32T,15a7468fc13891d77bf25bbc9235a07101f271ba,"alone, CPUs 0,1; load 2.2"

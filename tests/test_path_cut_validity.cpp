@@ -17,6 +17,7 @@
 #include <functional>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <random>
 #include <set>
 #include <string>
@@ -53,8 +54,9 @@ SupportData build_support(const cptp::Problem& prob, std::span<const double> x_v
     cptp::digraph_builder builder(prob.num_nodes());
     for (auto e : g.edges()) {
         const double xval = x_values[e];
-        if (xval <= tol)
+        if (xval <= tol) {
             continue;
+        }
         const int32_t u = g.edge_source(e);
         const int32_t v = g.edge_target(e);
         builder.add_arc(u, v, xval);
@@ -67,7 +69,7 @@ SupportData build_support(const cptp::Problem& prob, std::span<const double> x_v
 
 double evaluate_cut_lhs(const cptp::sep::Cut& cut, std::span<const double> x_values,
                         std::span<const double> y_values) {
-    const int32_t m = static_cast<int32_t>(x_values.size());
+    const auto m = static_cast<int32_t>(x_values.size());
     double lhs = 0.0;
     for (size_t k = 0; k < cut.indices.size(); ++k) {
         const int32_t idx = cut.indices[k];
@@ -90,9 +92,9 @@ std::vector<CutSignature> normalize_cut_signatures(const std::vector<cptp::sep::
         std::vector<std::pair<int32_t, int64_t>> terms;
         terms.reserve(cut.indices.size());
         for (size_t k = 0; k < cut.indices.size(); ++k) {
-            terms.push_back({cut.indices[k], quantize_coeff(cut.values[k])});
+            terms.emplace_back(cut.indices[k], quantize_coeff(cut.values[k]));
         }
-        std::sort(terms.begin(), terms.end());
+        std::ranges::sort(terms);
 
         // Merge duplicates if any separator emits repeated variable indices.
         std::vector<std::pair<int32_t, int64_t>> merged;
@@ -103,24 +105,28 @@ std::vector<CutSignature> normalize_cut_signatures(const std::vector<cptp::sep::
                 merged.push_back(t);
             }
         }
-        out.push_back({quantize_coeff(cut.rhs), std::move(merged)});
+        out.emplace_back(quantize_coeff(cut.rhs), std::move(merged));
     }
-    std::sort(out.begin(), out.end());
+    std::ranges::sort(out);
     return out;
 }
 
 int32_t edge_index(const cptp::Problem& prob, int32_t a, int32_t b) {
-    if (a > b)
+    if (a > b) {
         std::swap(a, b);
+    }
     const auto& g = prob.graph();
     for (int32_t e : g.incident_edges(a)) {
-        if (g.other_endpoint(e, a) == b)
+        if (g.other_endpoint(e, a) == b) {
             return e;
+        }
     }
     return -1;
 }
 
-cptp::Problem make_validation_path_problem() {
+// With `terminal_demand` > 0 the source and target carry that demand and the
+// capacity grows by both, so the same paths fit (#170).
+cptp::Problem make_validation_path_problem(double terminal_demand = 0.0) {
     cptp::Problem prob;
     std::vector<cptp::Edge> edges;
     std::vector<double> costs;
@@ -140,8 +146,8 @@ cptp::Problem make_validation_path_problem() {
     }
 
     std::vector<double> profits = {0, 2, 2, 2, 2, 0};
-    std::vector<double> demands = {0, 2, 2, 2, 2, 0};
-    constexpr double capacity = 6.0;
+    std::vector<double> demands = {terminal_demand, 2, 2, 2, 2, terminal_demand};
+    const double capacity = 6.0 + 2.0 * terminal_demand;
     prob.build(6, edges, costs, profits, demands, capacity, 0, 5);
     return prob;
 }
@@ -163,18 +169,22 @@ std::vector<IntegerPathSolution> enumerate_feasible_paths(const cptp::Problem& p
 
     auto push_solution = [&]() {
         double demand_sum = 0.0;
-        for (int32_t node : path_nodes)
+        for (int32_t node : path_nodes) {
             demand_sum += prob.demand(node);
-        if (demand_sum > cap + 1e-9)
+        }
+        if (demand_sum > cap + 1e-9) {
             return;
+        }
 
         IntegerPathSolution sol;
         sol.x_values.assign(m, 0.0);
         sol.y_values.assign(n, 0.0);
-        for (int32_t e : path_edges)
+        for (int32_t e : path_edges) {
             sol.x_values[e] = 1.0;
-        for (int32_t node : path_nodes)
+        }
+        for (int32_t node : path_nodes) {
             sol.y_values[node] = 1.0;
+        }
         out.push_back(std::move(sol));
     };
 
@@ -186,8 +196,9 @@ std::vector<IntegerPathSolution> enumerate_feasible_paths(const cptp::Problem& p
 
         for (int32_t e : g.incident_edges(u)) {
             const int32_t v = g.other_endpoint(e, u);
-            if (visited[v])
+            if (visited[v]) {
                 continue;
+            }
             visited[v] = true;
             path_nodes.push_back(v);
             path_edges.push_back(e);
@@ -288,15 +299,22 @@ EquivalentInstances make_comb_equivalent_instances() {
     return {std::move(tour), std::move(path)};
 }
 
+// The classic comb point (#218), on the tour instance and its depot split:
+// triangles {0,1,2} and {3,4,5} at 1/2, teeth 0-3, 1-4, 2-5 at 1, y = 1 on
+// 0..5 and 0 on customer 6. The depot edges split as
+// x_tour(0,i) = x_path(0,i) + x_path(i,7). Both points satisfy their degree
+// rows, and the comb with handle {0,1,2} (the path's {0,7,1,2}) and those
+// teeth is violated by 1/2.
 EquivalentSample make_comb_equivalent_sample(const EquivalentInstances& inst) {
     EquivalentSample sample;
-    sample.x_tour.assign(inst.tour.num_edges(), 0.02);
-    sample.y_tour.assign(inst.tour.num_nodes(), 0.2);
-    sample.x_path.assign(inst.path.num_edges(), 0.02);
-    sample.y_path.assign(inst.path.num_nodes(), 0.2);
-
-    sample.y_tour[0] = 1.0;
-    sample.y_path[0] = 1.0;
+    sample.x_tour.assign(inst.tour.num_edges(), 0.0);
+    sample.y_tour.assign(inst.tour.num_nodes(), 0.0);
+    sample.x_path.assign(inst.path.num_edges(), 0.0);
+    sample.y_path.assign(inst.path.num_nodes(), 0.0);
+    for (int i = 0; i <= 5; ++i) {
+        sample.y_tour[i] = 1.0;
+        sample.y_path[i] = 1.0;
+    }
     sample.y_path[inst.path.target()] = 1.0;
 
     auto set_tour = [&](int a, int b, double v) {
@@ -310,38 +328,100 @@ EquivalentSample make_comb_equivalent_sample(const EquivalentInstances& inst) {
         sample.x_path[e] = v;
     };
 
-    // Handle H = {terminal, 1,2,3}. Keep depot-split mapping exact:
-    // x_tour(0,i) = x_path(0,i) + x_path(i,7).
-    for (int u : {1, 2, 3}) {
-        set_tour(0, u, 0.9);
-        set_path(0, u, 0.45);
-        set_path(u, 7, 0.45);
+    // Triangle {0,1,2}: the depot edges go to the source and the target copy.
+    set_tour(0, 1, 0.5);
+    set_path(0, 1, 0.5);
+    set_tour(0, 2, 0.5);
+    set_path(2, 7, 0.5);
+    set_tour(1, 2, 0.5);
+    set_path(1, 2, 0.5);
+    // Triangle {3,4,5}.
+    for (auto [a, b] : std::vector<std::pair<int, int>>{{3, 4}, {3, 5}, {4, 5}}) {
+        set_tour(a, b, 0.5);
+        set_path(a, b, 0.5);
     }
-    // Keep outside customers out of the handle while preserving split mapping.
-    for (int u : {4, 5, 6}) {
-        set_tour(0, u, 0.05);
-        set_path(0, u, 0.025);
-        set_path(u, 7, 0.025);
-    }
-    set_path(0, 7, 0.0);
-
-    // Dense inside structure boosts x(E(H)).
-    for (auto [a, b] : std::vector<std::pair<int, int>>{{1, 2}, {1, 3}, {2, 3}}) {
-        set_tour(a, b, 0.85);
-        set_path(a, b, 0.85);
-    }
-
-    // Three disjoint teeth to outside customers.
-    // Keep them below Comb BFS thresholds (0.3/0.5) so outside nodes stay outside
-    // H.
-    set_tour(1, 4, 0.25);
-    set_path(1, 4, 0.25);
-    set_tour(2, 5, 0.25);
-    set_path(2, 5, 0.25);
-    set_tour(3, 6, 0.25);
-    set_path(3, 6, 0.25);
+    // Teeth; the depot tooth 0-3 splits in half over both terminals.
+    set_tour(0, 3, 1.0);
+    set_path(0, 3, 0.5);
+    set_path(3, 7, 0.5);
+    set_tour(1, 4, 1.0);
+    set_path(1, 4, 1.0);
+    set_tour(2, 5, 1.0);
+    set_path(2, 5, 1.0);
 
     return sample;
+}
+
+// x(delta(i)) = 2 y_i, and = y_i at the terminals of a path.
+void require_degree_rows(const cptp::Problem& prob, std::span<const double> x,
+                         std::span<const double> y) {
+    const auto& g = prob.graph();
+    for (int32_t i = 0; i < prob.num_nodes(); ++i) {
+        double degree = 0.0;
+        for (auto e : g.incident_edges(i)) {
+            degree += x[e];
+        }
+        const bool terminal = !prob.is_tour() && (i == prob.source() || i == prob.target());
+        REQUIRE(std::abs(degree - (terminal ? 1.0 : 2.0) * y[i]) <= 1e-12);
+    }
+}
+
+// Every feasible tour through the depot with at least one customer, as
+// incidence vectors; a one-customer tour uses its depot edge twice (x = 2).
+std::vector<IntegerPathSolution> enumerate_feasible_tours(const cptp::Problem& prob) {
+    const auto& g = prob.graph();
+    const int32_t n = prob.num_nodes();
+    const int32_t m = prob.num_edges();
+    const int32_t depot = prob.source();
+
+    std::vector<IntegerPathSolution> out;
+    std::vector<bool> visited(n, false);
+    std::vector<int32_t> path_nodes{depot};
+    std::vector<int32_t> path_edges;
+    visited[depot] = true;
+
+    auto push_tour = [&](int32_t closing_edge) {
+        double demand_sum = 0.0;
+        for (int32_t node : path_nodes) {
+            demand_sum += prob.demand(node);
+        }
+        if (demand_sum > prob.capacity() + 1e-9) {
+            return;
+        }
+        IntegerPathSolution sol;
+        sol.x_values.assign(m, 0.0);
+        sol.y_values.assign(n, 0.0);
+        for (int32_t e : path_edges) {
+            sol.x_values[e] += 1.0;
+        }
+        sol.x_values[closing_edge] += 1.0;
+        for (int32_t node : path_nodes) {
+            sol.y_values[node] = 1.0;
+        }
+        out.push_back(std::move(sol));
+    };
+
+    std::function<void(int32_t)> dfs = [&](int32_t u) {
+        for (int32_t e : g.incident_edges(u)) {
+            const int32_t v = g.other_endpoint(e, u);
+            if (v == depot && u != depot) {
+                push_tour(e);
+                continue;
+            }
+            if (visited[v]) {
+                continue;
+            }
+            visited[v] = true;
+            path_nodes.push_back(v);
+            path_edges.push_back(e);
+            dfs(v);
+            path_edges.pop_back();
+            path_nodes.pop_back();
+            visited[v] = false;
+        }
+    };
+    dfs(depot);
+    return out;
 }
 
 std::vector<EquivalentSample> build_equivalent_samples(const EquivalentInstances& inst,
@@ -352,7 +432,8 @@ std::vector<EquivalentSample> build_equivalent_samples(const EquivalentInstances
     const int32_t m_path = path.num_edges();
 
     std::vector<int32_t> idx_t_depot(5, -1);
-    std::vector<int32_t> idx_p_src(5, -1), idx_p_tgt(5, -1);
+    std::vector<int32_t> idx_p_src(5, -1);
+    std::vector<int32_t> idx_p_tgt(5, -1);
     int32_t idx_p_st = edge_index(path, 0, 5);
     int32_t idx_t_cc[5][5];
     int32_t idx_p_cc[5][5];
@@ -410,8 +491,9 @@ std::vector<EquivalentSample> build_equivalent_samples(const EquivalentInstances
                 sample.x_path[idx_p_cc[i][j]] = b;
             }
         }
-        if (idx_p_st >= 0)
+        if (idx_p_st >= 0) {
             sample.x_path[idx_p_st] = 1.0;
+        }
 
         out.push_back(std::move(sample));
     }
@@ -432,8 +514,9 @@ SetStats compute_set_stats(const cptp::Problem& prob, std::span<const double> x_
     const auto& g = prob.graph();
     const int32_t n = prob.num_nodes();
     for (int32_t i = 0; i < n; ++i) {
-        if (!in_S[i])
+        if (!in_S[i]) {
             continue;
+        }
         const double d = prob.demand(i);
         s.dS += d;
         s.served_demand += d * y_values[i];
@@ -444,8 +527,9 @@ SetStats compute_set_stats(const cptp::Problem& prob, std::span<const double> x_
         const int32_t v = g.edge_target(e);
         const bool u_in = in_S[u];
         const bool v_in = in_S[v];
-        if (u_in == v_in)
+        if (u_in == v_in) {
             continue;
+        }
         const int32_t outside = u_in ? v : u;
         const double x = x_values[e];
         s.cut_flow += x;
@@ -468,8 +552,9 @@ std::vector<std::pair<std::vector<double>, std::vector<double>>> build_fractiona
         std::vector<double> y(n, 0.0);
         y[source] = 1.0;
         y[target] = 1.0;
-        for (int32_t i = 1; i < n - 1; ++i)
+        for (int32_t i = 1; i < n - 1; ++i) {
             y[i] = 0.6;
+        }
 
         const auto& g = prob.graph();
         for (auto e : g.edges()) {
@@ -485,7 +570,7 @@ std::vector<std::pair<std::vector<double>, std::vector<double>>> build_fractiona
                 x[e] = 0.08;
             }
         }
-        samples.push_back({std::move(x), std::move(y)});
+        samples.emplace_back(std::move(x), std::move(y));
     }
 
     std::mt19937 rng(1234567);
@@ -493,8 +578,9 @@ std::vector<std::pair<std::vector<double>, std::vector<double>>> build_fractiona
     for (int sample = 0; sample < 120; ++sample) {
         std::vector<double> x(m, 0.0);
         std::vector<double> y(n, 0.0);
-        for (int32_t i = 0; i < n; ++i)
+        for (int32_t i = 0; i < n; ++i) {
             y[i] = 0.1 + 0.8 * u01(rng);
+        }
         y[source] = 1.0;
         y[target] = 1.0;
 
@@ -503,7 +589,7 @@ std::vector<std::pair<std::vector<double>, std::vector<double>>> build_fractiona
             const double p = u01(rng);
             x[e] = (p < 0.45) ? (0.55 + 0.45 * u01(rng)) : (0.03 * u01(rng));
         }
-        samples.push_back({std::move(x), std::move(y)});
+        samples.emplace_back(std::move(x), std::move(y));
     }
 
     return samples;
@@ -511,11 +597,11 @@ std::vector<std::pair<std::vector<double>, std::vector<double>>> build_fractiona
 
 std::vector<double> compute_all_pairs(const cptp::Problem& prob) {
     const int32_t n = prob.num_nodes();
-    constexpr double inf = std::numeric_limits<double>::infinity();
-    std::vector<double> all_pairs(static_cast<size_t>(n) * n, inf);
+    constexpr double kInf = std::numeric_limits<double>::infinity();
+    std::vector<double> all_pairs(static_cast<size_t>(n) * n, kInf);
     for (int32_t s = 0; s < n; ++s) {
         auto row = cptp::preprocess::forward_labeling(prob, s);
-        std::copy(row.begin(), row.end(), all_pairs.begin() + static_cast<ptrdiff_t>(s) * n);
+        std::ranges::copy(row, all_pairs.begin() + static_cast<ptrdiff_t>(s) * n);
     }
     return all_pairs;
 }
@@ -530,8 +616,9 @@ double compute_comb_lhs(const cptp::Problem& prob, std::span<const double> x,
     for (auto e : g.edges()) {
         const int32_t u = g.edge_source(e);
         const int32_t v = g.edge_target(e);
-        if (in_handle[u] && in_handle[v])
+        if (in_handle[u] && in_handle[v]) {
             lhs += x[e];
+        }
     }
     for (const auto& [a, b] : teeth) {
         const int32_t e = edge_index(prob, a, b);
@@ -539,15 +626,12 @@ double compute_comb_lhs(const cptp::Problem& prob, std::span<const double> x,
         lhs += x[e];
     }
     for (int32_t i = 0; i < n; ++i) {
-        if (in_handle[i])
+        if (in_handle[i]) {
             lhs -= y[i];
+        }
     }
     for (const auto& [a, b] : teeth) {
-        const bool a_in = in_handle[a] != 0;
-        const bool b_in = in_handle[b] != 0;
-        REQUIRE(a_in != b_in);
-        const int32_t out = a_in ? b : a;
-        lhs -= y[out];
+        REQUIRE((in_handle[a] != 0) != (in_handle[b] != 0));
     }
     return lhs;
 }
@@ -564,29 +648,35 @@ double compute_comb_lhs_path_split(const cptp::Problem& prob, std::span<const do
     for (auto e : g.edges()) {
         const int32_t u = g.edge_source(e);
         const int32_t v = g.edge_target(e);
-        if (!in_handle[u] || !in_handle[v])
+        if (!in_handle[u] || !in_handle[v]) {
             continue;
-        if ((u == source && v == target) || (u == target && v == source))
+        }
+        if ((u == source && v == target) || (u == target && v == source)) {
             continue;
+        }
         lhs += x[e];
     }
+    // A tooth at the depot is the merged edge: both terminal copies.
     for (const auto& [a, b] : teeth) {
-        const int32_t e = edge_index(prob, a, b);
-        REQUIRE(e >= 0);
-        lhs += x[e];
+        REQUIRE((in_handle[a] != 0) != (in_handle[b] != 0));
+        if (a == source || b == source) {
+            const int32_t other = a == source ? b : a;
+            const int32_t e_s = edge_index(prob, source, other);
+            const int32_t e_t = edge_index(prob, other, target);
+            REQUIRE(e_s >= 0);
+            REQUIRE(e_t >= 0);
+            lhs += x[e_s] + x[e_t];
+        } else {
+            const int32_t e = edge_index(prob, a, b);
+            REQUIRE(e >= 0);
+            lhs += x[e];
+        }
     }
     for (int32_t i = 0; i < n; ++i) {
-        if (i == target || !in_handle[i])
+        if (i == target || !in_handle[i]) {
             continue;
+        }
         lhs -= y[i];
-    }
-    for (const auto& [a, b] : teeth) {
-        const bool a_in = in_handle[a] != 0;
-        const bool b_in = in_handle[b] != 0;
-        REQUIRE(a_in != b_in);
-        const int32_t out = a_in ? b : a;
-        REQUIRE(out != target);
-        lhs -= y[out];
     }
     return lhs;
 }
@@ -609,6 +699,8 @@ void validate_separator_on_path(
             .y_offset = m,
             .tol = 1e-6,
             .flow_tree = support.tree.get(),
+            .support_graph = &support.graph,
+            .support_capacity = &support.capacity,
         };
 
         const auto cuts = separator.separate(ctx);
@@ -653,15 +745,77 @@ TEST_CASE("Path cut families generate only valid cuts on all feasible s-t paths"
     }
 }
 
+namespace {
+
+// The cuts `separator` gives at every sample, with the support graph
+// multistar's largest side needs.
+template <typename SeparatorT>
+std::vector<std::vector<CutSignature>> cuts_per_sample(
+    const cptp::Problem& prob,
+    const std::vector<std::pair<std::vector<double>, std::vector<double>>>& samples,
+    SeparatorT separator) {
+    std::vector<std::vector<CutSignature>> out;
+    for (const auto& [x_values, y_values] : samples) {
+        auto support = build_support(prob, x_values);
+        const cptp::sep::SeparationContext ctx{
+            .problem = prob,
+            .x_values = x_values,
+            .y_values = y_values,
+            .x_offset = 0,
+            .y_offset = prob.num_edges(),
+            .tol = 1e-6,
+            .flow_tree = support.tree.get(),
+            .support_graph = &support.graph,
+            .support_capacity = &support.capacity,
+        };
+        out.push_back(normalize_cut_signatures(separator.separate(ctx)));
+    }
+    return out;
+}
+
+}  // namespace
+
+TEST_CASE("GLM-type cuts on an s-t path discount positive terminal demand (#170)",
+          "[separators][path][validity]") {
+    // Source and target carry demand 1 and the capacity is 8: the same paths
+    // fit as with zero terminal demand and capacity 6, so the cuts must be
+    // the same, and valid on every feasible path.
+    const auto loaded = make_validation_path_problem(1.0);
+    const auto reference = make_validation_path_problem();
+    REQUIRE_FALSE(loaded.is_tour());
+    const auto feasible_paths = enumerate_feasible_paths(loaded);
+    REQUIRE(feasible_paths.size() == enumerate_feasible_paths(reference).size());
+    const auto samples = build_fractional_samples(loaded);
+
+    SECTION("Multistar") {
+        validate_separator_on_path(loaded, feasible_paths, samples,
+                                   cptp::sep::MultistarSeparator{});
+        REQUIRE(cuts_per_sample(loaded, samples, cptp::sep::MultistarSeparator{}) ==
+                cuts_per_sample(reference, samples, cptp::sep::MultistarSeparator{}));
+    }
+    SECTION("Multistar, largest side") {
+        const cptp::sep::MultistarSeparator largest(cptp::sep::CapacityRows::kAll, true);
+        validate_separator_on_path(loaded, feasible_paths, samples, largest);
+        REQUIRE(cuts_per_sample(loaded, samples, largest) ==
+                cuts_per_sample(reference, samples, largest));
+    }
+    SECTION("RGLM") {
+        validate_separator_on_path(loaded, feasible_paths, samples, cptp::sep::RGLMSeparator{});
+        REQUIRE(cuts_per_sample(loaded, samples, cptp::sep::RGLMSeparator{}) ==
+                cuts_per_sample(reference, samples, cptp::sep::RGLMSeparator{}));
+    }
+}
+
 TEST_CASE("Equivalent tour and s-t path trigger same cut families", "[separators][path][equiv]") {
     const auto inst = make_equivalent_instances();
     const auto samples = build_equivalent_samples(inst, 80);
-    constexpr double tol = 1e-9;
+    constexpr double kTol = 1e-9;
     const double Q = inst.tour.capacity();
     double d_total = 0.0;
     for (int32_t i = 0; i < inst.tour.num_nodes(); ++i) {
-        if (i != inst.tour.source())
+        if (i != inst.tour.source()) {
             d_total += inst.tour.demand(i);
+        }
     }
 
     // Customer subsets over {1,2,3,4}. In path model, 0=source and 5=target are
@@ -684,24 +838,25 @@ TEST_CASE("Equivalent tour and s-t path trigger same cut families", "[separators
                 compute_set_stats(inst.path, sample.x_path, sample.y_path, in_path);
 
             // Basic mapped quantities should match exactly.
-            REQUIRE(std::abs(st_tour.dS - st_path.dS) <= tol);
-            REQUIRE(std::abs(st_tour.served_demand - st_path.served_demand) <= tol);
-            REQUIRE(std::abs(st_tour.cut_flow - st_path.cut_flow) <= tol);
-            REQUIRE(std::abs(st_tour.star_sum - st_path.star_sum) <= tol);
+            REQUIRE(std::abs(st_tour.dS - st_path.dS) <= kTol);
+            REQUIRE(std::abs(st_tour.served_demand - st_path.served_demand) <= kTol);
+            REQUIRE(std::abs(st_tour.cut_flow - st_path.cut_flow) <= kTol);
+            REQUIRE(std::abs(st_tour.star_sum - st_path.star_sum) <= kTol);
 
             // SEC (for any target customer t in S): 2*y_t - x(delta(S))
             for (int b = 0; b < 4; ++b) {
-                if (!(mask & (1 << b)))
+                if (!(mask & (1 << b))) {
                     continue;
+                }
                 const int32_t t = b + 1;
                 const double sec_tour = 2.0 * sample.y_tour[t] - st_tour.cut_flow;
                 const double sec_path = 2.0 * sample.y_path[t] - st_path.cut_flow;
-                REQUIRE(std::abs(sec_tour - sec_path) <= tol);
+                REQUIRE(std::abs(sec_tour - sec_path) <= kTol);
             }
 
             // RCI violation
             const double Q_r = std::fmod(st_tour.dS, Q);
-            if (Q_r > tol) {
+            if (Q_r > kTol) {
                 const double k = std::ceil(st_tour.dS / Q);
                 if (k > 1.0) {
                     const double rci_tour =
@@ -710,7 +865,7 @@ TEST_CASE("Equivalent tour and s-t path trigger same cut families", "[separators
                     const double rci_path =
                         2.0 * (k - st_path.dS / Q_r) -
                         (st_path.cut_flow - (2.0 * st_path.served_demand) / Q_r);
-                    REQUIRE(std::abs(rci_tour - rci_path) <= tol);
+                    REQUIRE(std::abs(rci_tour - rci_path) <= kTol);
                 }
             }
 
@@ -719,12 +874,12 @@ TEST_CASE("Equivalent tour and s-t path trigger same cut families", "[separators
                                     (st_tour.cut_flow - (2.0 / Q) * st_tour.star_sum);
             const double glm_path = (2.0 / Q) * st_path.served_demand -
                                     (st_path.cut_flow - (2.0 / Q) * st_path.star_sum);
-            REQUIRE(std::abs(glm_tour - glm_path) <= tol);
+            REQUIRE(std::abs(glm_tour - glm_path) <= kTol);
 
             // RGLM violation
             const double alpha = 2.0 * d_total - st_tour.dS;
             const double r = std::fmod(alpha, Q);
-            if (r > tol) {
+            if (r > kTol) {
                 const double k = std::ceil(alpha / Q);
                 if (k > 1.0) {
                     const double beta_tour = (st_tour.dS - st_tour.served_demand) +
@@ -733,7 +888,7 @@ TEST_CASE("Equivalent tour and s-t path trigger same cut families", "[separators
                                              2.0 * (d_total - st_path.dS) - st_path.star_sum;
                     const double rglm_tour = (2.0 * k - 2.0 * beta_tour / r) - st_tour.cut_flow;
                     const double rglm_path = (2.0 * k - 2.0 * beta_path / r) - st_path.cut_flow;
-                    REQUIRE(std::abs(rglm_tour - rglm_path) <= tol);
+                    REQUIRE(std::abs(rglm_tour - rglm_path) <= kTol);
                 }
             }
         }
@@ -745,8 +900,8 @@ TEST_CASE("Equivalent tour and s-t path emit matching SPI customer cuts", "[spi]
     const auto samples = build_equivalent_samples(inst, 80);
     const auto ap_tour = compute_all_pairs(inst.tour);
     const auto ap_path = compute_all_pairs(inst.path);
-    constexpr double ub = 90.0;
-    constexpr double tol = 1e-6;
+    constexpr double kUb = 90.0;
+    constexpr double kTol = 1e-6;
 
     auto normalize_spi = [](const std::vector<cptp::sep::Cut>& cuts, int32_t y_offset) {
         std::set<uint32_t> keys;
@@ -776,9 +931,9 @@ TEST_CASE("Equivalent tour and s-t path emit matching SPI customer cuts", "[spi]
             .y_values = sample.y_tour,
             .x_offset = 0,
             .y_offset = inst.tour.num_edges(),
-            .tol = tol,
+            .tol = kTol,
             .flow_tree = support_tour.tree.get(),
-            .upper_bound = ub,
+            .upper_bound = kUb,
             .all_pairs = ap_tour,
         };
         cptp::sep::SeparationContext ctx_path{
@@ -787,9 +942,9 @@ TEST_CASE("Equivalent tour and s-t path emit matching SPI customer cuts", "[spi]
             .y_values = sample.y_path,
             .x_offset = 0,
             .y_offset = inst.path.num_edges(),
-            .tol = tol,
+            .tol = kTol,
             .flow_tree = support_path.tree.get(),
-            .upper_bound = ub,
+            .upper_bound = kUb,
             .all_pairs = ap_path,
         };
 
@@ -802,6 +957,100 @@ TEST_CASE("Equivalent tour and s-t path emit matching SPI customer cuts", "[spi]
         const auto keys_path = normalize_spi(cuts_path, inst.path.num_edges());
         REQUIRE(keys_tour == keys_path);
     }
+}
+
+namespace {
+
+double path_objective(const cptp::Problem& prob, const IntegerPathSolution& sol) {
+    double obj = 0.0;
+    for (int32_t e = 0; e < prob.num_edges(); ++e) {
+        obj += prob.edge_cost(e) * sol.x_values[e];
+    }
+    for (int32_t v = 0; v < prob.num_nodes(); ++v) {
+        obj -= prob.profit(v) * sol.y_values[v];
+    }
+    return obj;
+}
+
+// Every SPI row at (x, y) holds on every enumerated path whose objective is
+// at or below `ub`, and the rows themselves are violated at (x, y).
+size_t check_spi_against_routes(const cptp::Problem& prob, std::span<const double> all_pairs,
+                                double ub, const std::vector<double>& x_values,
+                                const std::vector<double>& y_values,
+                                const std::vector<IntegerPathSolution>& routes) {
+    auto support = build_support(prob, x_values);
+    const cptp::sep::SeparationContext ctx{
+        .problem = prob,
+        .x_values = x_values,
+        .y_values = y_values,
+        .x_offset = 0,
+        .y_offset = prob.num_edges(),
+        .tol = 1e-6,
+        .flow_tree = support.tree.get(),
+        .upper_bound = ub,
+        .all_pairs = all_pairs,
+    };
+    cptp::sep::SPISeparator spi;
+    const auto cuts = spi.separate(ctx);
+    for (const auto& cut : cuts) {
+        REQUIRE(evaluate_cut_lhs(cut, x_values, y_values) > cut.rhs + 1e-6);
+        // Only pair covers (RHS 1) are lifted; larger covers stay unlifted.
+        if (cut.rhs > 1.0 + 1e-9) {
+            REQUIRE(static_cast<double>(cut.size()) == cut.rhs + 1.0);
+        }
+        for (const auto& route : routes) {
+            if (path_objective(prob, route) > ub + 1e-6) {
+                continue;
+            }
+            REQUIRE(evaluate_cut_lhs(cut, route.x_values, route.y_values) <= cut.rhs + 1e-6);
+        }
+    }
+    return cuts.size();
+}
+
+}  // namespace
+
+TEST_CASE("SPI lifting checks candidates against previously lifted customers (#171)",
+          "[spi][path][validity]") {
+    // Open path 0 -> 5, zero profits, unit demands, capacity 6.  Customers 1
+    // and 2 each conflict with 3 and 4 under UB 12, but 3 and 4 do not
+    // conflict with each other: 0-3-4-5 costs 10.
+    cptp::Problem prob;
+    const std::vector<cptp::Edge> edges = {{0, 1}, {1, 5}, {0, 2}, {2, 5},
+                                           {0, 3}, {3, 4}, {4, 5}, {1, 2}};
+    const std::vector<double> costs = {6, 6, 6, 6, 3, 4, 3, 100};
+    const std::vector<double> profits(6, 0.0);
+    const std::vector<double> demands = {0, 1, 1, 1, 1, 0};
+    prob.build(6, edges, costs, profits, demands, 6.0, 0, 5);
+    REQUIRE_FALSE(prob.is_tour());
+
+    constexpr double kUb = 12.0;
+    const auto all_pairs = compute_all_pairs(prob);
+    const auto routes = enumerate_feasible_paths(prob);
+    REQUIRE(std::ranges::any_of(routes, [&](const IntegerPathSolution& r) {
+        return std::abs(path_objective(prob, r) - 10.0) <= 1e-9;
+    }));
+
+    const std::vector<double> x_values = {.2, .2, .2, .2, .6, .6, .6, .8};
+    const std::vector<double> y_values = {1, .6, .6, .6, .6, 1};
+    REQUIRE(check_spi_against_routes(prob, all_pairs, kUb, x_values, y_values, routes) > 0);
+}
+
+TEST_CASE("SPI emits only rows valid on routes within the incumbent bound",
+          "[spi][path][validity]") {
+    auto prob = make_validation_path_problem();
+    const auto all_pairs = compute_all_pairs(prob);
+    const auto routes = enumerate_feasible_paths(prob);
+    const auto samples = build_fractional_samples(prob);
+    size_t produced = 0;
+    // Route objectives run from 15 (0-5 direct) upwards; each UB leaves some
+    // routes inside the bound and cuts the rest off.
+    for (const double ub : {15.0, 17.0, 19.0, 21.0}) {
+        for (const auto& [x_values, y_values] : samples) {
+            produced += check_spi_against_routes(prob, all_pairs, ub, x_values, y_values, routes);
+        }
+    }
+    REQUIRE(produced > 0);
 }
 
 TEST_CASE("Comb path emits valid cuts on crafted sample", "[comb][path][validity]") {
@@ -848,24 +1097,27 @@ TEST_CASE("Comb expression and separator behavior match across equivalent tour/p
     const auto inst = make_comb_equivalent_instances();
     const auto sample = make_comb_equivalent_sample(inst);
 
+    require_degree_rows(inst.tour, sample.x_tour, sample.y_tour);
+    require_degree_rows(inst.path, sample.x_path, sample.y_path);
+
     // Expression-level equivalence on mapped handle/teeth.
     std::vector<uint8_t> H_tour(inst.tour.num_nodes(), 0);
     std::vector<uint8_t> H_path(inst.path.num_nodes(), 0);
     H_tour[0] = 1;
     H_path[0] = 1;
     H_path[inst.path.target()] = 1;
-    for (int i : {1, 2, 3}) {
+    for (int i : {1, 2}) {
         H_tour[i] = 1;
         H_path[i] = 1;
     }
-    std::vector<std::pair<int32_t, int32_t>> teeth = {{1, 4}, {2, 5}, {3, 6}};
+    std::vector<std::pair<int32_t, int32_t>> teeth = {{0, 3}, {1, 4}, {2, 5}};
     const double lhs_tour =
         compute_comb_lhs(inst.tour, sample.x_tour, sample.y_tour, H_tour, teeth);
     const double lhs_path =
         compute_comb_lhs_path_split(inst.path, sample.x_path, sample.y_path, H_path, teeth);
     const double rhs = 1.0;  // (t-1)/2 with t=3
     REQUIRE(std::abs(lhs_tour - lhs_path) <= 1e-9);
-    REQUIRE(lhs_tour - rhs > 1e-6);
+    REQUIRE(std::abs(lhs_tour - rhs - 0.5) <= 1e-9);
 
     // Separator-level check: both formulations should produce comb cuts, and
     // best violation should agree under the mapped LP sample.
@@ -912,10 +1164,12 @@ TEST_CASE("Comb expression and separator behavior match across equivalent tour/p
 
     auto max_violation = [](const std::vector<cptp::sep::Cut>& cuts) {
         double best = -std::numeric_limits<double>::infinity();
-        for (const auto& c : cuts)
+        for (const auto& c : cuts) {
             best = std::max(best, c.violation);
+        }
         return best;
     };
+    REQUIRE(std::abs(max_violation(cuts_tour) - 0.5) <= 1e-9);
     REQUIRE(std::abs(max_violation(cuts_tour) - max_violation(cuts_path)) <= 1e-6);
 }
 
@@ -958,4 +1212,225 @@ TEST_CASE("Comb path ignores split-terminal artifact variables", "[comb][path][i
     st_perturbed.x_path[st_edge] = 0.93;
     const auto sig_st = normalize_cut_signatures(run_comb_path(st_perturbed));
     REQUIRE(sig_st == sig_base);
+}
+
+namespace {
+
+// Both chain fixing bounds, for every ordered pair of distinct edges a route
+// uses (the adjacent one only when they share an end), never exceed that
+// route's net cost; returns the number of adjacent pairs checked.
+int64_t check_chain_bounds(const cptp::Problem& prob, std::span<const IntegerPathSolution> routes) {
+    const int32_t n = prob.num_nodes();
+    std::vector<double> all_pairs;
+    for (int32_t r = 0; r < n; ++r) {
+        const auto row = cptp::preprocess::labeling_from(prob, r);
+        REQUIRE(row.size() == static_cast<size_t>(n));
+        all_pairs.insert(all_pairs.end(), row.begin(), row.end());
+    }
+    const auto f = cptp::preprocess::labeling_from(prob, prob.source());
+    const auto b = cptp::preprocess::labeling_from(prob, prob.target());
+    // As edge_elimination: the depot profit on a tour, 0 on a path.
+    const double correction = prob.is_tour() ? prob.profit(prob.source()) : 0.0;
+
+    const auto& g = prob.graph();
+    int64_t adjacent_pairs = 0;
+    for (const auto& route : routes) {
+        double cost = 0.0;
+        std::vector<int32_t> used;
+        for (int32_t e = 0; e < prob.num_edges(); ++e) {
+            if (route.x_values[e] > 0.5) {
+                cost += route.x_values[e] * prob.edge_cost(e);
+                used.push_back(e);
+            }
+        }
+        for (int32_t v = 0; v < n; ++v) {
+            cost -= route.y_values[v] * prob.profit(v);
+        }
+        for (const int32_t fixed : used) {
+            for (const int32_t other : used) {
+                if (fixed == other) {
+                    continue;
+                }
+                INFO("fixed " << g.edge_source(fixed) << "-" << g.edge_target(fixed) << ", other "
+                              << g.edge_source(other) << "-" << g.edge_target(other)
+                              << ", route cost " << cost);
+                CHECK(cptp::preprocess::chain_lower_bound(prob, all_pairs, fixed, other,
+                                                          correction) <= cost + 1e-9);
+                const bool adjacent = g.edge_source(other) == g.edge_source(fixed) ||
+                                      g.edge_source(other) == g.edge_target(fixed) ||
+                                      g.edge_target(other) == g.edge_source(fixed) ||
+                                      g.edge_target(other) == g.edge_target(fixed);
+                if (adjacent) {
+                    ++adjacent_pairs;
+                    CHECK(cptp::preprocess::chain_lower_bound_adjacent(prob, f, b, fixed, other,
+                                                                       correction) <= cost + 1e-9);
+                }
+            }
+        }
+    }
+    return adjacent_pairs;
+}
+
+// A complete graph on points of a line with shuffled indices, so a route may
+// take an edge against its stored direction (low index first): source 0 at
+// x=0, node 4 at x=10 and customers 1, 2, 3 at x=8, 2, 5.
+cptp::Problem line_problem(int32_t target) {
+    const std::vector<double> x = {0.0, 8.0, 2.0, 5.0, 10.0};
+    const auto n = static_cast<int32_t>(x.size());
+    std::vector<cptp::Edge> edges;
+    std::vector<double> costs;
+    for (int32_t i = 0; i < n; ++i) {
+        for (int32_t j = i + 1; j < n; ++j) {
+            edges.push_back({i, j});
+            costs.push_back(std::abs(x[i] - x[j]));
+        }
+    }
+    const std::vector<double> profits = {0, 1, 1, 1, 0};
+    const std::vector<double> demands = {0, 1, 1, 1, 0};
+    cptp::Problem prob;
+    prob.build(n, edges, costs, profits, demands, 3.0, 0, target);
+    return prob;
+}
+
+}  // namespace
+
+TEST_CASE("Chain fixing bounds never exceed a feasible s-t path's cost (#219)",
+          "[chain_fixing][path][validity]") {
+    // Target 4 at x=10: the route runs away from the source to the customers.
+    const auto prob = line_problem(4);
+    REQUIRE_FALSE(prob.is_tour());
+    const auto paths = enumerate_feasible_paths(prob);
+    REQUIRE_FALSE(paths.empty());
+    REQUIRE(check_chain_bounds(prob, paths) > 0);
+}
+
+TEST_CASE("Chain fixing bounds never exceed a feasible tour's cost",
+          "[chain_fixing][tour][validity]") {
+    SECTION("line instance as a tour") {
+        const auto prob = line_problem(0);
+        REQUIRE(prob.is_tour());
+        const auto tours = enumerate_feasible_tours(prob);
+        REQUIRE_FALSE(tours.empty());
+        REQUIRE(check_chain_bounds(prob, tours) > 0);
+    }
+    SECTION("edges meeting at the depot") {
+        // Tour 0-1-2-0 costs 20 + 1 - 20 = 1, the optimum; 0-3-0 costs 1.5. A
+        // bound reading edges 0-1 and 0-2 as the walk 0 -> 1 -> 0 -> 2 -> 0
+        // (f[1] + c01 + c02 + b[2] = 2) fixes x02 to 0 once x01 = 1.
+        const std::vector<cptp::Edge> edges = {{0, 1}, {0, 2}, {0, 3}, {1, 2}, {1, 3}, {2, 3}};
+        const std::vector<double> costs = {10.0, 10.0, 5.75, 1.0, 100.0, 100.0};
+        const std::vector<double> profits = {0, 10, 10, 10};
+        const std::vector<double> demands = {0, 1, 1, 1};
+        cptp::Problem prob;
+        prob.build(4, edges, costs, profits, demands, 2.0, 0, 0);
+        REQUIRE(prob.is_tour());
+        const auto tours = enumerate_feasible_tours(prob);
+        REQUIRE_FALSE(tours.empty());
+        REQUIRE(check_chain_bounds(prob, tours) > 0);
+    }
+}
+
+namespace {
+
+// The point with its nodes relabelled by `perm` (old node -> new node), on a
+// complete graph.
+std::pair<std::vector<double>, std::vector<double>> relabel(const cptp::Problem& prob,
+                                                            std::span<const double> x,
+                                                            std::span<const double> y,
+                                                            std::span<const int32_t> perm) {
+    const auto& g = prob.graph();
+    std::vector<double> x_new(x.size(), 0.0);
+    std::vector<double> y_new(y.size(), 0.0);
+    for (auto e : g.edges()) {
+        const int32_t e_new = edge_index(prob, perm[g.edge_source(e)], perm[g.edge_target(e)]);
+        REQUIRE(e_new >= 0);
+        x_new[e_new] = x[e];
+    }
+    for (size_t i = 0; i < y.size(); ++i) {
+        y_new[perm[i]] = y[i];
+    }
+    return {std::move(x_new), std::move(y_new)};
+}
+
+// Runs the comb separator on the classic point, on relabellings of it that
+// move the nodes in `movable`, and on the generic fractional samples. Every
+// cut must hold at every feasible solution, and every relabelled classic
+// point must give a comb violated by 1/2. Returns the number of cuts.
+size_t check_combs_against(const cptp::Problem& prob, const std::vector<double>& x0,
+                           const std::vector<double>& y0, const std::vector<int32_t>& movable,
+                           const std::vector<IntegerPathSolution>& feasible) {
+    std::mt19937 rng(218);
+    std::vector<std::pair<std::vector<double>, std::vector<double>>> classic;
+    classic.emplace_back(x0, y0);
+    for (int k = 0; k < 40; ++k) {
+        std::vector<int32_t> perm(prob.num_nodes());
+        std::ranges::iota(perm, 0);
+        std::vector<int32_t> images = movable;
+        std::ranges::shuffle(images, rng);
+        for (size_t i = 0; i < movable.size(); ++i) {
+            perm[movable[i]] = images[i];
+        }
+        classic.push_back(relabel(prob, x0, y0, perm));
+    }
+    const auto generic = build_fractional_samples(prob);
+
+    size_t produced = 0;
+    auto run = [&](const std::vector<double>& x, const std::vector<double>& y) {
+        auto support = build_support(prob, x);
+        const cptp::sep::SeparationContext ctx{
+            .problem = prob,
+            .x_values = x,
+            .y_values = y,
+            .x_offset = 0,
+            .y_offset = prob.num_edges(),
+            .tol = 1e-6,
+            .flow_tree = support.tree.get(),
+        };
+        cptp::sep::CombSeparator comb;
+        auto cuts = comb.separate(ctx);
+        for (const auto& cut : cuts) {
+            REQUIRE(std::abs(evaluate_cut_lhs(cut, x, y) - cut.rhs - cut.violation) <= 1e-9);
+            REQUIRE(cut.violation > 1e-6);
+            for (const auto& sol : feasible) {
+                REQUIRE(evaluate_cut_lhs(cut, sol.x_values, sol.y_values) <= cut.rhs + 1e-9);
+            }
+        }
+        produced += cuts.size();
+        return cuts;
+    };
+
+    for (const auto& [x, y] : classic) {
+        const auto cuts = run(x, y);
+        REQUIRE_FALSE(cuts.empty());
+        for (const auto& cut : cuts) {
+            REQUIRE(std::abs(cut.violation - 0.5) <= 1e-9);
+        }
+    }
+    for (const auto& [x, y] : generic) {
+        run(x, y);
+    }
+    return produced;
+}
+
+}  // namespace
+
+TEST_CASE("Comb cuts hold at every feasible tour and s-t path", "[comb][path][validity]") {
+    const auto inst = make_comb_equivalent_instances();
+    const auto sample = make_comb_equivalent_sample(inst);
+    require_degree_rows(inst.tour, sample.x_tour, sample.y_tour);
+    require_degree_rows(inst.path, sample.x_path, sample.y_path);
+
+    SECTION("tour") {
+        const auto tours = enumerate_feasible_tours(inst.tour);
+        // 6 one-customer tours plus every cycle through the depot.
+        REQUIRE(tours.size() > 6);
+        const std::vector<int32_t> all_nodes = {0, 1, 2, 3, 4, 5, 6};
+        REQUIRE(check_combs_against(inst.tour, sample.x_tour, sample.y_tour, all_nodes, tours) > 0);
+    }
+    SECTION("path") {
+        const auto paths = enumerate_feasible_paths(inst.path);
+        REQUIRE_FALSE(paths.empty());
+        const std::vector<int32_t> customers = {1, 2, 3, 4, 5, 6};
+        REQUIRE(check_combs_against(inst.path, sample.x_path, sample.y_path, customers, paths) > 0);
+    }
 }

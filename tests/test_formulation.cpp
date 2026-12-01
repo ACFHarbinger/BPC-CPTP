@@ -3,13 +3,14 @@
 #include "Highs.h"
 
 #include <cstdio>
+#include <exception>
 #include <filesystem>
 #include <iostream>
 #include <vector>
 
 // Build and solve formulation WITHOUT separators.
 // Then verify a known optimal tour is feasible.
-int main(int argc, char* argv[]) {
+int main(int argc, char* argv[]) try {
     if (argc < 2) {
         fprintf(stderr, "Usage: %s <instance.sppcc>\n", argv[0]);
         return 1;
@@ -51,12 +52,12 @@ int main(int argc, char* argv[]) {
         std::vector<int> indices;
         std::vector<double> values;
         for (auto e : graph.incident_edges(i)) {
-            indices.push_back(static_cast<int>(e));
+            indices.push_back(e);
             values.push_back(1.0);
         }
         indices.push_back(m + i);
         values.push_back(-2.0);
-        highs.addRow(0.0, 0.0, (int)indices.size(), indices.data(), values.data());
+        highs.addRow(0.0, 0.0, static_cast<int>(indices.size()), indices.data(), values.data());
     }
 
     // Depot: y_depot = 1
@@ -78,8 +79,8 @@ int main(int argc, char* argv[]) {
             }
         }
         if (!indices.empty()) {
-            highs.addRow(-kHighsInf, prob.capacity(), (int)indices.size(), indices.data(),
-                         values.data());
+            highs.addRow(-kHighsInf, prob.capacity(), static_cast<int>(indices.size()),
+                         indices.data(), values.data());
         }
     }
 
@@ -89,7 +90,7 @@ int main(int argc, char* argv[]) {
     double obj_val;
     highs.getInfoValue("objective_function_value", obj_val);
     printf("HiGHS objective: %.2f (our_obj = %.2f)\n", obj_val, -obj_val);
-    printf("Model status: %d\n", (int)highs.getModelStatus());
+    printf("Model status: %d\n", static_cast<int>(highs.getModelStatus()));
 
     // Print the solution tour
     const auto& sol = highs.getSolution();
@@ -112,4 +113,7 @@ int main(int argc, char* argv[]) {
     }
 
     return 0;
+} catch (const std::exception& e) {
+    fprintf(stderr, "Error: %s\n", e.what());
+    return 1;
 }

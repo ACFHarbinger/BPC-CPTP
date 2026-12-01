@@ -1,5 +1,5 @@
 #!/bin/sh
-# wcp: pre-push base=c4f9e3c64b56
+# wcp: pre-push base=a8b7e8bb7b96
 # Linear history on the trunk, then the review receipt.
 #
 # A real file in this repository, not a shim — see the note in `commit-msg` for
@@ -162,6 +162,41 @@ if [ -n "$blocked" ]; then
 	err "Push blocked: the trunk takes no merge commits."
 	exit 1
 fi
+
+# This project's own: commit-msg lets `fixup!`/`squash!`/`amend!` subjects
+# through so `git rebase --autosquash` works, so this is where they stop. Same
+# range and the same open-but-not-silent rule as the merge check above.
+while read -r local_ref local_sha remote_ref remote_sha extra; do
+	[ -n "${remote_sha:-}" ] || continue
+	[ -z "${extra:-}" ] || continue
+	is_trunk_ref "$remote_ref" || continue
+	is_sha "$local_sha" && is_sha "$remote_sha" || continue
+	is_absent "$local_sha" && continue
+	# A trunk the remote does not have yet: all of its history lands.
+	range="$remote_sha..$local_sha"
+	is_absent "$remote_sha" && range=$local_sha
+	if ! found=$(git log --format='%h %s' "$range" -- 2>/dev/null); then
+		err "warning: $remote_ref: git could not resolve $(printf '%.12s' "$remote_sha")..$(printf '%.12s' "$local_sha"), so this push was not checked for fixup! commits. \`git fetch\` and push again to have it checked."
+		continue
+	fi
+	found=$(printf '%s\n' "$found" | grep -E '^[0-9a-f]+ (fixup|squash|amend)! ') || continue
+	err "=== Unsquashed fixups ==="
+	err "This push adds commits to $remote_ref that were meant to be folded away:"
+	err "$(printf '%s\n' "$found" | sed 's/^/      /')"
+	err "Fold them in and push the result:"
+	# Named branch, as the merge check's remedy does: `feature:main` pushed
+	# from `main` must not rebase `main`.
+	case $local_ref in refs/heads/*) branch=" ${local_ref#refs/heads/}" ;; *) branch='' ;; esac
+	if is_absent "$remote_sha"; then
+		err "      GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash --root$branch"
+	else
+		err "      GIT_SEQUENCE_EDITOR=: git rebase -i --autosquash $(printf '%.12s' "$remote_sha")$branch"
+	fi
+	err "Push blocked: fixup!, squash! and amend! commits do not land on the trunk."
+	exit 1
+done <<EOF
+$refs
+EOF
 
 # ------------------------------------------------------------------ receipts
 #
@@ -330,7 +365,10 @@ fi
 # wherever that is) is what makes its build cheap, not a kept build directory.
 # Submodules are checked out, and `.venv/bin` (the pinned tools) of this
 # checkout, or of the main checkout from a linked worktree, is put first on
-# PATH.
+# PATH; the first of them holding a Python is the blocks' `Python3_ROOT_DIR`
+# (and `Python_ROOT_DIR`), with `VIRTUAL_ENV` and `CONDA_PREFIX` unset, so a
+# CMake build finds that interpreter rather than one the caller had active
+# (#228).
 #
 # **Lint only what the push changed.** A C++ project registers clang-tidy as
 # one ctest test per source, named `clang_tidy:<path from the repository
@@ -395,7 +433,9 @@ fi
 # ccache's hits and misses over it, and once more on one line at the end.
 #
 # Skipped when the push changes only documentation: `*.md` other than
-# CLAUDE.md (its blocks are this CI's commands), LICENSE, .gitignore.
+# CLAUDE.md (its blocks are this CI's commands), README.md and those under
+# docs/ (the docs_build test builds the site from them; docs/options.md the
+# options_doc test reads too), LICENSE, .gitignore.
 
 #: The test-name prefix of a project's per-source clang-tidy tests.
 TIDY_TESTS='clang_tidy:'
@@ -2117,12 +2157,25 @@ local_ci() {
 	# `pre-commit`: the worktree's own `.venv` may be missing, or hold only what
 	# `uv run` installed there.
 	tools=''
+	main_venv=''
 	if common=$(git rev-parse --git-common-dir 2>/dev/null) &&
 		common=$(CDPATH='' cd -- "$common" 2>/dev/null && pwd) &&
 		[ "${common%/.git}" != "$common" ] && [ -d "${common%/.git}/.venv/bin" ]; then
-		tools="${common%/.git}/.venv/bin:"
+		main_venv="${common%/.git}/.venv"
+		tools="$main_venv/bin:"
 	fi
 	[ ! -d "$top/.venv/bin" ] || tools="$top/.venv/bin:$tools"
+	# The interpreter a build binds to (#228): the first of those with a
+	# Python. CMake's FindPython prefers an active virtualenv or conda env to
+	# its hints and PATH, so one the caller happened to have active would
+	# otherwise win: those are unset and the venv is the hint. Not exported
+	# as VIRTUAL_ENV, which `uv pip` would install into from the worktree.
+	venv=''
+	if [ -x "$top/.venv/bin/python" ]; then
+		venv="$top/.venv"
+	elif [ -n "$main_venv" ] && [ -x "$main_venv/bin/python" ]; then
+		venv=$main_venv
+	fi
 	CI_SRC=$(cd "$src" && pwd -P)
 	CI_LOGICAL_SRC=$src
 	CI_TIMINGS="$work/timings"
@@ -2201,6 +2254,12 @@ local_ci() {
 			*) unset -f ctest ;;
 			esac
 			PATH="$tools$PATH"
+			if [ -n "$venv" ]; then
+				Python_ROOT_DIR=$venv
+				Python3_ROOT_DIR=$venv
+				export Python_ROOT_DIR Python3_ROOT_DIR
+				unset VIRTUAL_ENV CONDA_PREFIX
+			fi
 			cd "$src"
 			unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 			eval "$block"
@@ -2281,7 +2340,7 @@ for sha in $(printf '%s\n' "$pushed" | awk 'NF { print $1 }' | awk '!seen[$0]++'
 	fi
 	CI_CHANGED=$(printf '%s\n' "$pushed" | awk -v sha="$sha" '$1 == sha { print substr($0, length(sha) + 2) }')
 	code=$(printf '%s\n' "$CI_CHANGED" |
-		awk '$0 == "CLAUDE.md" || !($0 == "" || /\.md$/ || $0 == "LICENSE" || $0 == ".gitignore")')
+		awk '$0 == "CLAUDE.md" || $0 == "README.md" || /^docs\// || !($0 == "" || /\.md$/ || $0 == "LICENSE" || $0 == ".gitignore")')
 	if [ -z "$code" ]; then
 		err "=== Local CI: skipped for $(printf '%.12s' "$sha"), which changes only documentation ==="
 		continue

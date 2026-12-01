@@ -3,9 +3,11 @@
 #include "core/gomory_hu.h"
 #include "core/problem.h"
 #include "parallel/parallel.h"
+#include "sep/capacity_rows.h"
 
 #include <algorithm>
 #include <cmath>
+#include <span>
 #include <vector>
 
 namespace cptp::sep {
@@ -25,12 +27,14 @@ struct RCICandidate {
 /// Returns violation (positive = violated).
 double compute_violation(const RCICandidate& c, double Q, double tol) {
     double Q_r = std::fmod(c.d_S, Q);
-    if (Q_r <= tol)
+    if (Q_r <= tol) {
         return -1.0;
+    }
 
     double k = std::ceil(c.d_S / Q);
-    if (k <= 1.0)
+    if (k <= 1.0) {
         return -1.0;
+    }
 
     double rhs = 2.0 * (k - c.d_S / Q_r);
     double lhs = c.cut_flow - (2.0 * c.served_demand) / Q_r;
@@ -41,7 +45,7 @@ double compute_violation(const RCICandidate& c, double Q, double tol) {
 /// For non-bottleneck cuts, the depot may be on either side.
 /// S is always the side NOT containing the depot.
 RCICandidate make_candidate(const gomory_hu_tree& tree, int32_t cut_node, const Problem& prob,
-                            const SeparationContext& ctx) {
+                            std::span<const double> d, const SeparationContext& ctx) {
     const auto& graph = prob.graph();
     const int32_t n = prob.num_nodes();
     const int32_t depot = prob.source();
@@ -59,12 +63,12 @@ RCICandidate make_candidate(const gomory_hu_tree& tree, int32_t cut_node, const 
 
     for (int32_t i = 0; i < n; ++i) {
         bool on_source_side = !tree.on_root_side(cut_node, i);
-        bool in_S = (depot_on_source) ? !on_source_side : on_source_side;
+        bool in_S = depot_on_source ? !on_source_side : on_source_side;
 
         if (in_S && i != depot && (is_tour || i != path_target)) {
             c.in_S[i] = true;
-            c.d_S += prob.demand(i);
-            c.served_demand += prob.demand(i) * ctx.y_values[i];
+            c.d_S += d[i];
+            c.served_demand += d[i] * ctx.y_values[i];
         }
     }
 
@@ -85,11 +89,12 @@ RCICandidate make_candidate(const gomory_hu_tree& tree, int32_t cut_node, const 
 }
 
 /// Incrementally update candidate when adding node j to S.
-void add_node(RCICandidate& c, int32_t j, const Problem& prob, const SeparationContext& ctx) {
+void add_node(RCICandidate& c, int32_t j, const Problem& prob, std::span<const double> d,
+              const SeparationContext& ctx) {
     const auto& graph = prob.graph();
     c.in_S[j] = true;
-    c.d_S += prob.demand(j);
-    c.served_demand += prob.demand(j) * ctx.y_values[j];
+    c.d_S += d[j];
+    c.served_demand += d[j] * ctx.y_values[j];
 
     for (int32_t e : graph.incident_edges(j)) {
         int32_t other = graph.other_endpoint(e, j);
@@ -104,11 +109,12 @@ void add_node(RCICandidate& c, int32_t j, const Problem& prob, const SeparationC
 }
 
 /// Incrementally update candidate when removing node j from S.
-void remove_node(RCICandidate& c, int32_t j, const Problem& prob, const SeparationContext& ctx) {
+void remove_node(RCICandidate& c, int32_t j, const Problem& prob, std::span<const double> d,
+                 const SeparationContext& ctx) {
     const auto& graph = prob.graph();
     c.in_S[j] = false;
-    c.d_S -= prob.demand(j);
-    c.served_demand -= prob.demand(j) * ctx.y_values[j];
+    c.d_S -= d[j];
+    c.served_demand -= d[j] * ctx.y_values[j];
 
     for (int32_t e : graph.incident_edges(j)) {
         int32_t other = graph.other_endpoint(e, j);
@@ -124,8 +130,8 @@ void remove_node(RCICandidate& c, int32_t j, const Problem& prob, const Separati
 
 /// Run add/drop local search on a candidate.
 /// Returns the best violation found.
-double add_drop_search(RCICandidate& c, const Problem& prob, const SeparationContext& ctx, double Q,
-                       double tol) {
+double add_drop_search(RCICandidate& c, const Problem& prob, std::span<const double> d,
+                       const SeparationContext& ctx, double Q, double tol) {
     const auto& graph = prob.graph();
     const int32_t n = prob.num_nodes();
     const int32_t depot = prob.source();
@@ -146,20 +152,21 @@ double add_drop_search(RCICandidate& c, const Problem& prob, const SeparationCon
             double best_drop_viol = best_viol;
 
             for (int32_t i = 0; i < n; ++i) {
-                if (!c.in_S[i] || i == depot || (!is_tour && i == path_target))
+                if (!c.in_S[i] || i == depot || (!is_tour && i == path_target)) {
                     continue;
+                }
 
-                remove_node(c, i, prob, ctx);
+                remove_node(c, i, prob, d, ctx);
                 double v = compute_violation(c, Q, tol);
                 if (v > best_drop_viol + tol) {
                     best_drop_viol = v;
                     best_drop = i;
                 }
-                add_node(c, i, prob, ctx);
+                add_node(c, i, prob, d, ctx);
             }
 
             if (best_drop >= 0) {
-                remove_node(c, best_drop, prob, ctx);
+                remove_node(c, best_drop, prob, d, ctx);
                 best_viol = best_drop_viol;
                 drop_improved = true;
                 improved = true;
@@ -174,8 +181,9 @@ double add_drop_search(RCICandidate& c, const Problem& prob, const SeparationCon
             double best_add_viol = best_viol;
 
             for (int32_t i = 0; i < n; ++i) {
-                if (c.in_S[i] || i == depot || (!is_tour && i == path_target))
+                if (c.in_S[i] || i == depot || (!is_tour && i == path_target)) {
                     continue;
+                }
 
                 bool adjacent = false;
                 for (int32_t e : graph.incident_edges(i)) {
@@ -185,20 +193,21 @@ double add_drop_search(RCICandidate& c, const Problem& prob, const SeparationCon
                         break;
                     }
                 }
-                if (!adjacent)
+                if (!adjacent) {
                     continue;
+                }
 
-                add_node(c, i, prob, ctx);
+                add_node(c, i, prob, d, ctx);
                 double v = compute_violation(c, Q, tol);
                 if (v > best_add_viol + tol) {
                     best_add_viol = v;
                     best_add = i;
                 }
-                remove_node(c, i, prob, ctx);
+                remove_node(c, i, prob, d, ctx);
             }
 
             if (best_add >= 0) {
-                add_node(c, best_add, prob, ctx);
+                add_node(c, best_add, prob, d, ctx);
                 best_viol = best_add_viol;
                 add_improved = true;
                 improved = true;
@@ -210,8 +219,8 @@ double add_drop_search(RCICandidate& c, const Problem& prob, const SeparationCon
 }
 
 /// Build a Cut from a finalized candidate, choosing the sparser form.
-Cut build_cut(const RCICandidate& c, const Problem& prob, const SeparationContext& ctx, double Q,
-              double tol) {
+Cut build_cut(const RCICandidate& c, const Problem& prob, std::span<const double> d,
+              const SeparationContext& ctx, double Q, double tol) {
     const auto& graph = prob.graph();
     const int32_t n = prob.num_nodes();
 
@@ -226,10 +235,11 @@ Cut build_cut(const RCICandidate& c, const Problem& prob, const SeparationContex
         int32_t v = graph.edge_target(e);
         bool u_in = c.in_S[u];
         bool v_in = c.in_S[v];
-        if (u_in && v_in)
+        if (u_in && v_in) {
             n_inside++;
-        else if (u_in != v_in)
+        } else if (u_in != v_in) {
             n_delta++;
+        }
     }
 
     bool use_inside_form = (n_inside < n_delta);
@@ -250,11 +260,14 @@ Cut build_cut(const RCICandidate& c, const Problem& prob, const SeparationContex
         }
 
         for (int32_t i = 0; i < n; ++i) {
-            if (!c.in_S[i])
+            if (!c.in_S[i]) {
                 continue;
-            double q_i = prob.demand(i);
+            }
+            // Keep every nonzero coefficient: dropping a negative one
+            // (q_i < Q_r) would tighten the cut past validity (#169).
+            double q_i = d[i];
             double coeff = -(1.0 - q_i / Q_r);
-            if (std::abs(coeff) > tol) {
+            if (coeff != 0.0) {
                 cut.indices.push_back(ctx.y_offset + i);
                 cut.values.push_back(coeff);
             }
@@ -273,11 +286,13 @@ Cut build_cut(const RCICandidate& c, const Problem& prob, const SeparationContex
         }
 
         for (int32_t i = 0; i < n; ++i) {
-            if (!c.in_S[i])
+            if (!c.in_S[i]) {
                 continue;
-            double q_i = prob.demand(i);
-            if (q_i <= 0)
+            }
+            double q_i = d[i];
+            if (q_i <= 0) {
                 continue;
+            }
 
             double coeff = 2.0 * q_i / Q_r;
             cut.indices.push_back(ctx.y_offset + i);
@@ -296,13 +311,19 @@ std::vector<Cut> RCISeparator::separate(const SeparationContext& ctx) {
     const auto& prob = ctx.problem;
     const int32_t n = prob.num_nodes();
     const double tol = ctx.tol;
-    const double Q = prob.capacity();
     const int32_t depot = prob.source();
     const bool is_tour = prob.is_tour();
     const int32_t path_target = prob.target();
 
-    if (Q <= 0 || !ctx.flow_tree)
+    // Rows that can give a cut: Q_k > 0 (as row 0 alone was before) and
+    // bounded (an unbounded row has ceil(d(S)/Q_k) <= 1, so no RCI), plus
+    // the surrogate row when it is on (#112).
+    const SurrogateRow surrogate = surrogate_ ? surrogate_row(prob) : SurrogateRow{};
+    const std::vector<CapacityRowView> rows = capacity_row_views(prob, rows_, surrogate);
+
+    if (rows.empty() || !ctx.flow_tree) {
         return {};
+    }
 
     const auto& tree = *ctx.flow_tree;
 
@@ -324,42 +345,60 @@ std::vector<Cut> RCISeparator::separate(const SeparationContext& ctx) {
         }
     }
 
-    if (candidates.empty())
+    if (candidates.empty()) {
         return {};
+    }
 
     // Step 2: Parallel evaluation and add/drop local search.
-    // Each candidate produces at most one cut.
+    // Each candidate produces at most one cut per row (kAll, kFirst), or one
+    // cut from its most violated row (kMostViolated).
     struct CutResult {
         Cut cut;
         double violation;
     };
     std::vector<std::vector<CutResult>> per_candidate(candidates.size());
 
-    parallel::parallel_for(0, static_cast<int>(candidates.size()), [&](int idx) {
-        auto& cr = candidates[static_cast<size_t>(idx)];
+    parallel::parallel_for(
+        0, static_cast<int>(candidates.size()),
+        [&](int idx) {
+            auto& cr = candidates[static_cast<size_t>(idx)];
+            auto& out = per_candidate[static_cast<size_t>(idx)];
 
-        auto c = make_candidate(tree, cr.node, prob, ctx);
+            for (const auto& row : rows) {
+                const double Q = row.capacity;
+                const std::span<const double> d = row.demand;
 
-        double Q_r = std::fmod(c.d_S, Q);
-        if (Q_r <= tol)
-            return;
-        double k = std::ceil(c.d_S / Q);
-        if (k <= 1.0)
-            return;
+                auto c = make_candidate(tree, cr.node, prob, d, ctx);
 
-        double viol = compute_violation(c, Q, tol);
+                double Q_r = std::fmod(c.d_S, Q);
+                if (Q_r <= tol) {
+                    continue;
+                }
+                double k = std::ceil(c.d_S / Q);
+                if (k <= 1.0) {
+                    continue;
+                }
 
-        // Run add/drop on violated candidates to strengthen.
-        if (viol > tol) {
-            viol = add_drop_search(c, prob, ctx, Q, tol);
-        }
+                double viol = compute_violation(c, Q, tol);
 
-        if (viol > tol) {
-            auto cut = build_cut(c, prob, ctx, Q, tol);
+                // Run add/drop on violated candidates to strengthen.
+                if (viol > tol) {
+                    viol = add_drop_search(c, prob, d, ctx, Q, tol);
+                }
 
-            per_candidate[static_cast<size_t>(idx)].push_back({std::move(cut), viol});
-        }
-    });
+                if (viol <= tol) {
+                    continue;
+                }
+                if (rows_ == CapacityRows::kMostViolated && !out.empty()) {
+                    if (viol <= out.front().violation) {
+                        continue;
+                    }
+                    out.clear();
+                }
+                out.push_back({build_cut(c, prob, d, ctx, Q, tol), viol});
+            }
+        },
+        ctx.threads);
 
     // Step 3: Collect, sort by violation, and cap output.
     std::vector<CutResult> results;
@@ -371,9 +410,8 @@ std::vector<Cut> RCISeparator::separate(const SeparationContext& ctx) {
 
     // Sort by violation descending — most violated first.
     // stable_sort preserves deterministic input order for equal violations.
-    std::stable_sort(results.begin(), results.end(), [](const CutResult& a, const CutResult& b) {
-        return a.violation > b.violation;
-    });
+    std::ranges::stable_sort(
+        results, [](const CutResult& a, const CutResult& b) { return a.violation > b.violation; });
 
     // Cap output: keep at most max_cuts per round. This avoids flooding
     // the LP with weak cuts that slow down the simplex.
