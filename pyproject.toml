@@ -39,7 +39,7 @@ select = [
     "B",    # flake8-bugbear
     "C901", # mccabe complexity
     "SIM",  # flake8-simplify
-    "TCH",  # flake8-type-checking
+    "TC",  # flake8-type-checking
 ]
 
 [tool.ruff.lint.mccabe]
